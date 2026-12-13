@@ -1,4 +1,4 @@
-# MMG 控制台 v1.0.1 绿色版
+# MMG 控制台 v1.0.2 绿色版
 
 单文件、免安装、删除即卸载。双击 `MMG控制台.exe` 就能用。
 
@@ -34,6 +34,21 @@ deploy\windows\            控制台与服务端共用的部署资源
 
 任何一步失败都会打印可复制的命令，照着在 PowerShell 里跑即可。国内网络装包慢可加 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`。
 
+**v1.0.2 新增：uv 装不上时自动改走 pip。** 部分机器（安全软件、企业策略）会拦掉 `uv.exe` 的联网，报 `os error 10013` 或 `tunnel error`，此时换镜像也没用。控制台检测到这种失败后会自动改用系统 Python 3.13 建一个独立虚拟环境再装：
+
+```
+python -m venv %USERPROFILE%\.mcp-manager\venv
+%USERPROFILE%\.mcp-manager\venv\Scripts\python -m pip install mcp-manager-gateway
+```
+
+装出来的 `mmg.exe` 在 `%USERPROFILE%\.mcp-manager\venv\Scripts\`，控制台会自动找到并显示版本，不需要改 PATH。这条路只用系统 Python 的 pip，网络走的是系统信任链，实测能装成功。
+
+## v1.0.2 修掉的三个坑
+
+1. **退出控制台后服务跟着消失**：以前服务的 stdout/stderr 接在控制台自己的管道上，控制台一退，管道断开，服务写日志时就崩了。现在改成重定向到日志文件，关掉控制台服务照样跑（要停请按 `[2]`）。
+2. **同一仓库换机器就起不来**：`.env` 里写的绝对路径（比如另一台机器的 `E:\`）在本机不存在时，服务端会直接退出。现在会自动改用程序目录下的 `data`，并在状态区给出黄色提示。
+3. **数据放在共享盘上必崩**：SQLite 不支持 SMB/网络盘，会报 `disk I/O error`。控制台检测到 `data` 位于网络盘时会提前警告，请把 `DATA_DIR` 指到本机硬盘。
+
 ## 菜单
 
 ```
@@ -49,7 +64,7 @@ deploy\windows\            控制台与服务端共用的部署资源
 
 颜色含义：**绿色**＝运行中且健康 / 已停止项里的"环境就绪"；**黄色**＝端口通但 `/healthz` 未通过 / 菜单项；**红色**＝已停止 / 环境缺件。
 
-绿色版没有 `.git` 源码仓库，升级走 PyPI（`uv tool install mcp-manager-gateway==<版本> --force`）；从源码仓库跑的话仍走 git 标签快进。
+绿色版没有 `.git` 源码仓库，升级走 PyPI（先试 `uv tool install mcp-manager-gateway==<版本> --force`，uv 被拦就自动改走 venv + pip）；从源码仓库跑的话仍走 git 标签快进。
 
 ## 配置
 
@@ -70,10 +85,10 @@ deploy\windows\            控制台与服务端共用的部署资源
 
 1. 控制台 `[5] 自启设置` → 关闭自启（删掉 HKCU Run 项）；
 2. 删掉整个目录；
-3. 想连服务端一起清掉，再执行 `uv tool uninstall mcp-manager-gateway`。
+3. 想连服务端一起清掉：uv 装的执行 `uv tool uninstall mcp-manager-gateway`；pip 路线装的直接删 `%USERPROFILE%\.mcp-manager\venv` 整个目录。
 
 唯一的注册表痕迹就是那条 Run 项，别的都不写系统目录。
 
 ## 版本
 
-控制台 `v1.0.1`，配套服务端 `1.6.9`。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。
+控制台 `v1.0.2`，配套服务端 `1.6.9`。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。

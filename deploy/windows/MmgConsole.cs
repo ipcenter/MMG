@@ -19,13 +19,14 @@ public static class MmgConsole
     static string mmgPath;
     static string homeDir;
     static string dataDir;
+    static string dataDirNote;   // data 目录被校正时的提示语
     static string consoleLogDir;
     static string gitExe;
     static string uvExe;
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.1";
+    const string ConsoleVersion = "1.0.2";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";
@@ -80,7 +81,31 @@ public static class MmgConsole
         dataDir = cfg.ContainsKey("DATA_DIR") && cfg["DATA_DIR"].Length > 0
             ? cfg["DATA_DIR"].Replace('/', '\\').TrimEnd('\\')
             : Path.Combine(projectDir, "data");
+        // 同一个仓库会在不同机器上挂成不同盘符（FIRELIGHT 是 E:，XY-S 是 Z:），
+        // 配置里的绝对路径可能指向本机不存在的盘 → 直接用会让 mmg 启动即退出，
+        // 控制台日志也写不进去。这里做一次存在性校正。
+        string root = null;
+        try { root = Path.GetPathRoot(dataDir); } catch { }
+        if (!string.IsNullOrEmpty(root) && !Directory.Exists(root))
+        {
+            dataDirNote = "配置的 DATA_DIR 指向本机不存在的盘 " + root + "，已改用程序目录下的 data";
+            dataDir = Path.Combine(projectDir, "data");
+        }
+        if (dataDirNote == null)
+        {
+            // SQLite 在 SMB/共享盘上会报 disk I/O error，提前提示
+            try
+            {
+                DriveInfo di = new DriveInfo(root);
+                if (di.DriveType == DriveType.Network)
+                    dataDirNote = "data 目录在网络盘（" + root + "）上，SQLite 不支持网络盘，服务可能启动失败；建议把 DATA_DIR 指到本机硬盘";
+            }
+            catch { }
+        }
         consoleLogDir = Path.Combine(dataDir, "logs", "console");
+        // 启动时就把 mmg 找全：ReadCurrentVersion() 早于任何菜单，
+        // 只认 ~\.local\bin 与 PATH 会把 venv 安装方式显示成"版本 (未知)"。
+        if (!File.Exists(mmgPath)) MmgOk();
         currentVersion = ReadCurrentVersion();
     }
 
@@ -248,6 +273,7 @@ public static class MmgConsole
             ColorLine("   环境: 就绪（uv + Python 3.13 + mmg）", OkColor);
         else
             ColorLine("   环境: 未就绪 —— 缺 " + EnvProblemText() + "  （按 [6] 检测并一键安装）", StoppedColor);
+        if (dataDirNote != null) ColorLine("   提示: " + dataDirNote, WarnColor);
     }
 
     // ---------- 配色 ----------
@@ -413,8 +439,19 @@ public static class MmgConsole
 
     static bool UvOk() { return IsRealFile(uvExe); }
 
-    // uv 管理的 3.13 解释器路径；没装返回 null
+    static string VenvDir() { return Path.Combine(homeDir, "venv"); }
+    static string VenvMmgPath() { return Path.Combine(VenvDir(), "Scripts\\mmg.exe"); }
+    static string VenvPythonPath() { return Path.Combine(VenvDir(), "Scripts\\python.exe"); }
+
+    // uv 管理的 3.13 → 系统 3.13（uv 联网被拦时靠它走 pip 路线）
     static string Python313Path()
+    {
+        string fromUv = UvPython313Path();
+        if (fromUv != null) return fromUv;
+        return SystemPython313();
+    }
+
+    static string UvPython313Path()
     {
         if (!UvOk()) return null;
         int code = -1;
@@ -431,9 +468,40 @@ public static class MmgConsole
         return null;
     }
 
+    static string SystemPython313()
+    {
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string[] cands = new string[]
+        {
+            Path.Combine(local, "Python\\pythoncore-3.13-64\\python.exe"),      // python.org 新安装器
+            Path.Combine(local, "Programs\\Python\\Python313\\python.exe"),      // 经典安装器
+            Path.Combine(pf, "Python313\\python.exe"),
+            Path.Combine(local, "Programs\\Python\\Python313-32\\python.exe")
+        };
+        foreach (string c in cands) if (File.Exists(c)) return c;
+        int code = -1;
+        string outp = Run("py.exe", new string[] { "-3.13", "-c", "import sys;print(sys.executable)" }, null, out code, 20000);
+        if (code == 0 && outp != null)
+        {
+            foreach (string line in outp.Split('\n'))
+            {
+                string s = line.Trim().Trim('"');
+                if (s.Length > 3 && File.Exists(s) && s.IndexOf("sandbox_runtime", StringComparison.OrdinalIgnoreCase) < 0) return s;
+            }
+        }
+        return null;
+    }
+
     static bool MmgOk()
     {
         if (IsRealFile(mmgPath)) return true;
+        string[] cands = new string[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local\\bin\\mmg.exe"),
+            VenvMmgPath()
+        };
+        foreach (string c in cands) if (File.Exists(c)) { mmgPath = c; return true; }
         string alt = SearchPath("mmg.exe");
         if (alt != null) { mmgPath = alt; return true; }
         return false;
@@ -481,6 +549,7 @@ public static class MmgConsole
             ColorLine("   [×] mmg 工具      未安装（uv tool install mcp-manager-gateway --python 3.13）", StoppedColor);
         Console.WriteLine("   安装模式: " + (HasRepo() ? "源码仓库（升级走 git 标签）" : "绿色版（升级走 PyPI）"));
         Console.WriteLine("   程序目录: " + projectDir);
+        if (MmgOk()) Console.WriteLine("   实际使用: " + mmgPath);
     }
 
     static void PrintEnvManualSteps()
@@ -494,6 +563,10 @@ public static class MmgConsole
         Console.WriteLine("    3) 安装网关本体");
         Console.WriteLine("       uv tool install mcp-manager-gateway --python 3.13");
         Console.WriteLine("       国内网络慢就加镜像: --index-url https://pypi.tuna.tsinghua.edu.cn/simple");
+        Console.WriteLine("    3b) 若上面报 os error 10013 / tunnel error（uv.exe 联网被拦），改用 pip：");
+        Console.WriteLine("       python -m venv %USERPROFILE%\\.mcp-manager\\venv");
+        Console.WriteLine("       %USERPROFILE%\\.mcp-manager\\venv\\Scripts\\python -m pip install mcp-manager-gateway");
+        Console.WriteLine("       装完 mmg.exe 在 %USERPROFILE%\\.mcp-manager\\venv\\Scripts\\，控制台会自动找到");
         Console.WriteLine("    完成后重新打开控制台（或注销重登）让 PATH 生效。");
     }
 
@@ -687,8 +760,15 @@ public static class MmgConsole
 
         Console.WriteLine();
         Console.WriteLine("  [3/3] 安装网关本体 ...");
-        // 优先装最新版；装不上再退回“当前已知版本”，避免把用户卡死
-        if (!InstallGatewayWithRetry(null) && !InstallGatewayWithRetry(currentVersion == "(未知)" ? null : currentVersion))
+        bool installed = InstallGatewayWithRetry(null);
+        if (!installed)
+        {
+            Console.WriteLine();
+            Console.WriteLine("  uv 这条路走不通（常见原因：杀软/系统策略拦了 uv.exe 的联网，报 os error 10013 或 tunnel error）。");
+            Console.WriteLine("  改用系统 Python + 独立 venv 走 pip ...");
+            installed = InstallViaVenv(null);
+        }
+        if (!installed)
         {
             Console.WriteLine("  网关安装失败。请检查网络后重试 [6]，或按下述命令手动执行。");
             PrintEnvManualSteps();
@@ -736,6 +816,51 @@ public static class MmgConsole
             bool mirror = i >= 2;   // 第 2 次起换清华镜像，国内网络下成功率高得多
             Console.WriteLine("  第 " + i + "/3 次尝试" + (mirror ? "（清华镜像）" : "（PyPI 官方源）") + " ...");
             if (InstallGateway(version, mirror)) return true;
+            if (i < 3) { Console.WriteLine("  等待 5 秒后重试 ..."); Thread.Sleep(5000); }
+        }
+        return false;
+    }
+
+    // uv 被系统策略/杀软拦网（os error 10013、tunnel error）时的备用路线：
+    // 用系统 Python 3.13 建一个独立 venv，再用 pip 装。venv 固定在 %USERPROFILE%\.mcp-manager\venv，删目录即卸载。
+    static bool InstallViaVenv(string version)
+    {
+        string py = Python313Path();
+        if (py == null)
+        {
+            Console.WriteLine("  没找到可用的 Python 3.13，pip 路线也走不了。");
+            return false;
+        }
+        string venv = VenvDir();
+        string vpy = VenvPythonPath();
+        if (!File.Exists(vpy))
+        {
+            Console.WriteLine("  用 " + py + " 创建独立环境: " + venv);
+            int rc0 = -1;
+            string o0 = Run(py, new string[] { "-m", "venv", venv }, null, out rc0, 600000);
+            if (rc0 != 0 || !File.Exists(vpy))
+            {
+                Console.WriteLine("  创建虚拟环境失败（退出码 " + rc0 + "）：" + Truncate(Tail(o0, 6), 600));
+                return false;
+            }
+        }
+        string spec = version == null || version.Length == 0 ? "mcp-manager-gateway" : "mcp-manager-gateway==" + version;
+        for (int i = 1; i <= 3; i++)
+        {
+            List<string> args = new List<string>();
+            args.Add("-m"); args.Add("pip"); args.Add("install"); args.Add("--upgrade"); args.Add(spec);
+            args.Add("--disable-pip-version-check");
+            if (i >= 2) { args.Add("--index-url"); args.Add("https://pypi.tuna.tsinghua.edu.cn/simple"); }
+            Console.WriteLine("  pip 安装（第 " + i + "/3 次" + (i >= 2 ? "，清华镜像" : "，PyPI 官方源") + "）...");
+            int rc = -1;
+            string outp = Run(vpy, args.ToArray(), null, out rc, 1800000);
+            if (rc == 0 && File.Exists(VenvMmgPath()))
+            {
+                Console.WriteLine("  " + Tail(outp, 2).Replace("\n", "\n  ").Trim());
+                mmgPath = VenvMmgPath();
+                return true;
+            }
+            Console.WriteLine("  本轮失败（退出码 " + rc + "）：" + Truncate(Tail(outp, 6), 600));
             if (i < 3) { Console.WriteLine("  等待 5 秒后重试 ..."); Thread.Sleep(5000); }
         }
         return false;
@@ -1210,7 +1335,9 @@ public static class MmgConsole
         if (!HasRepo())
         {
             Console.WriteLine("  绿色版：从 PyPI 重装" + (version == null ? "最新版" : " v" + version) + " ...");
-            return InstallGatewayWithRetry(version);
+            if (InstallGatewayWithRetry(version)) return true;
+            Console.WriteLine("  uv 路线失败，改用 venv + pip ...");
+            return InstallViaVenv(version);
         }
         for (int attempt = 1; attempt <= 3; attempt++)
         {
@@ -1365,9 +1492,12 @@ public static class MmgConsole
             if (probs.Count > 0)
             {
                 Console.WriteLine("  运行环境还没准备好，缺少: " + string.Join("、", probs.ToArray()));
-                Console.WriteLine("  回到菜单按 [6] 可检测并一键安装（uv → Python 3.13 → mmg）。");
+                Console.WriteLine("  回到菜单按 [6] 可检测并一键安装（uv → Python 3.13 → mmg，uv 被拦时自动改走 venv + pip）。");
             }
             Console.WriteLine("  手动命令: uv tool install mcp-manager-gateway --python 3.13");
+            Console.WriteLine("  若 uv 报 os error 10013 / tunnel error，改用 pip：");
+            Console.WriteLine("    python -m venv %USERPROFILE%\\.mcp-manager\\venv");
+            Console.WriteLine("    %USERPROFILE%\\.mcp-manager\\venv\\Scripts\\python -m pip install mcp-manager-gateway");
             return false;
         }
         try { if (!Directory.Exists(homeDir)) Directory.CreateDirectory(homeDir); } catch { }
@@ -1426,7 +1556,7 @@ public static class MmgConsole
         SetEnv("HOST", host);
         SetEnv("PORT", port);
         SetEnv("PUBLIC_URL", publicUrl);
-        if (cfg.ContainsKey("DATA_DIR")) SetEnv("DATA_DIR", cfg["DATA_DIR"]);
+        if (cfg.ContainsKey("DATA_DIR")) SetEnv("DATA_DIR", dataDir);   // 用校正后的路径，避免指向本机不存在的盘
         if (cfg.ContainsKey("DATABASE_URL")) SetEnv("DATABASE_URL", cfg["DATABASE_URL"]);
         if (cfg.ContainsKey("COOKIE_SECURE")) SetEnv("COOKIE_SECURE", cfg["COOKIE_SECURE"]);
         SetEnv("MCP_MANAGER_HOME", homeDir);
@@ -1440,34 +1570,40 @@ public static class MmgConsole
             if (!Directory.Exists(consoleLogDir)) Directory.CreateDirectory(consoleLogDir);
             logPath = Path.Combine(consoleLogDir, "mmg-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") +
                                    (attempt > 1 ? "-retry" + attempt : "") + ".log");
-            consoleLog = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
-            consoleLog.AutoFlush = true;
         }
-        catch { consoleLog = null; logPath = null; }
+        catch { logPath = null; }
         logPathOut = logPath;
 
         Console.WriteLine(attempt > 1
             ? "  正在启动 mmg serve（第 " + attempt + " 次）..."
             : "  正在启动 mmg serve ...");
 
-        ProcessStartInfo psi = new ProcessStartInfo(mmgPath, "serve");
+        // 关键：服务的 stdout/stderr 用文件重定向，绝不接成控制台自己的管道。
+        // 否则控制台一退出，管道断开，服务写日志时直接崩掉（表现为退出控制台后服务莫名消失）。
+        // 走 cmd 的命令行而不是 .cmd 脚本：命令行由 CreateProcessW 传 Unicode，
+        // 中文路径（D:\doubao测试\...）不会被 cmd 按 GBK 读成乱码。
+        ProcessStartInfo psi;
+        if (logPath != null)
+        {
+            string inner = "\"" + mmgPath + "\" serve 1>>\"" + logPath + "\" 2>&1";
+            psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"),
+                                       "/c \"" + inner + "\"");
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+        }
+        else
+        {
+            psi = new ProcessStartInfo(mmgPath, "serve");
+        }
         psi.UseShellExecute = false;
         psi.CreateNoWindow = true;
         psi.WorkingDirectory = homeDir;
-        psi.RedirectStandardOutput = true;
-        psi.RedirectStandardError = true;
-        psi.StandardOutputEncoding = Encoding.UTF8;
-        psi.StandardErrorEncoding = Encoding.UTF8;
 
         Process child = null;
         try
         {
             child = Process.Start(psi);
-            child.OutputDataReceived += OnOutput;
-            child.ErrorDataReceived += OnOutput;
-            child.BeginOutputReadLine();
-            child.BeginErrorReadLine();
-            Console.WriteLine("  已拉起进程 PID " + child.Id);
+            Console.WriteLine("  已拉起进程 PID " + child.Id +
+                              (logPath != null ? "（日志重定向到文件，退出控制台后服务继续运行）" : ""));
         }
         catch (Exception ex)
         {
@@ -1694,6 +1830,12 @@ public static class MmgConsole
             else sb.Append(a);
         }
         return sb.ToString();
+    }
+
+    static void TryDelete(string path)
+    {
+        if (path == null) return;
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
     static string Truncate(string text, int max)
