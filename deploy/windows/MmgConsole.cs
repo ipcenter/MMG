@@ -26,21 +26,49 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.3";
+    const string ConsoleVersion = "1.0.4";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";
     static Dictionary<string, string> cfg = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     static readonly object logLock = new object();
     static StreamWriter consoleLog;
+    static readonly object diagLock = new object();
+    static string diagLogPath;        // 控制台自身的全链路诊断日志（按天）
+    static bool diagBannerDone;
 
     public static int Main(string[] args)
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        try
+        {
+            return RunMain(args);
+        }
+        catch (Exception ex)
+        {
+            Diag("FATAL", "主控", "未捕获异常: " + ex.GetType().Name + ": " + ex.Message);
+            Diag("FATAL", "主控", "堆栈: " + ex.StackTrace);
+            Console.WriteLine();
+            Console.WriteLine("  控制台发生未预期的错误：" + ex.Message);
+            Console.WriteLine("  详细堆栈已写入诊断日志: " + (diagLogPath ?? "(不可用)"));
+            Console.WriteLine("  按回车退出...");
+            try { Console.ReadLine(); } catch { }
+            return 99;
+        }
+    }
+
+    static int RunMain(string[] args)
+    {
         Init();
+        Diag("INFO", "主控", "控制台 v" + ConsoleVersion + " 启动，参数: " + (args.Length == 0 ? "(菜单模式)" : string.Join(" ", args)));
+        Diag("INFO", "主控", "程序目录=" + projectDir + "  数据目录=" + dataDir);
+        Diag("INFO", "主控", "mmg=" + mmgPath + "  uv=" + (uvExe ?? "(未找到)") + "  git=" + gitExe);
+        Diag("INFO", "主控", "监听配置 " + host + ":" + port + "  服务端版本=" + currentVersion);
+        if (dataDirNote != null) Diag("WARN", "配置", dataDirNote);
         string mode = args.Length > 0 ? args[0].TrimStart('-', '/').ToLowerInvariant() : "";
         if (mode == "version") { Console.WriteLine(ConsoleVersion); return 0; }
         if (mode == "netcheck") { NetCheck(); return 0; }
+        if (mode == "log") { ShowDiagLog(); return 0; }
         if (mode == "status") { ShowHeader(); PrintStatus(); Console.WriteLine(); Console.WriteLine("按回车退出..."); Console.ReadLine(); return 0; }
         if (mode == "start") { return StartService() ? 0 : 1; }
         if (mode == "stop") { return StopService() ? 0 : 1; }
@@ -220,22 +248,25 @@ public static class MmgConsole
             ColorLine("  [4] 升级到最新版本", MenuColor);
             ColorLine("  [5] 自启设置（开 / 关）", MenuColor);
             ColorLine("  [6] 环境检测与准备（uv / Python 3.13 / mmg）", MenuColor);
+            ColorLine("  [7] 查看诊断日志（排查问题用）", MenuColor);
             ColorLine("  [R] 刷新状态", MenuColor);
             ColorLine("  [0] 退出", MenuColor);
             Console.WriteLine();
             ColorWrite("  请选择: ", MenuColor);
             string input = Console.ReadLine();
-            if (input == null) return 0;
+            if (input == null) { Diag("INFO", "菜单", "输入流结束，退出"); return 0; }
             input = input.Trim();
-            if (input == "0" || input.Equals("q", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (input.Length > 0) Diag("INFO", "菜单", "用户选择 [" + input + "]");
+            if (input == "0" || input.Equals("q", StringComparison.OrdinalIgnoreCase)) { DiagSep("控制台退出"); return 0; }
             if (input == "1") StartService();
             else if (input == "2") StopService();
             else if (input == "3") { Console.WriteLine(); CheckUpdates(); }
             else if (input == "4") Upgrade();
             else if (input == "5") { Console.WriteLine(); AutostartMenu(); }
             else if (input == "6") { Console.WriteLine(); EnvMenu(); }
+            else if (input == "7") ShowDiagLog();
             else if (input.Equals("r", StringComparison.OrdinalIgnoreCase) || input.Length == 0) continue;
-            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、6、R 或 0。"); Thread.Sleep(800); }
+            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、6、7、R 或 0。"); Thread.Sleep(800); }
         }
     }
 
@@ -517,6 +548,11 @@ public static class MmgConsole
         if (!UvOk()) envProblems.Add("uv");
         else if (Python313Path() == null) envProblems.Add("Python 3.13");
         if (!MmgOk()) envProblems.Add("mmg 工具");
+        Diag(envProblems.Count == 0 ? "INFO" : "WARN", "环境",
+             "检测结果: uv=" + (UvOk() ? uvExe : "缺") +
+             "  Python3.13=" + (Python313Path() ?? "缺") +
+             "  mmg=" + (MmgOk() ? mmgPath : "缺") +
+             (envProblems.Count == 0 ? "  → 就绪" : "  → 缺 " + string.Join("、", envProblems.ToArray())));
         return new List<string>(envProblems);
     }
 
@@ -625,12 +661,18 @@ public static class MmgConsole
                     wc.Headers.Add("User-Agent", "MmgConsole");
                     wc.DownloadFile(url, dest);
                 }
-                if (File.Exists(dest) && new FileInfo(dest).Length > 1024) { netRoute = cand[0]; return true; }
+                if (File.Exists(dest) && new FileInfo(dest).Length > 1024)
+                {
+                    netRoute = cand[0];
+                    Diag("INFO", "下载", "本程序 " + cand[0] + " 成功，" + new FileInfo(dest).Length + " 字节 → " + dest);
+                    return true;
+                }
             }
             catch (Exception ex)
             {
                 err = cand[0] + ": " + RootMessage(ex);
-                if (IsSocketDenied(ex)) break;   // 本进程被拦，换代理无用，直接换工具
+                Diag("ERROR", "下载", "本程序 " + cand[0] + " 失败: " + RootMessage(ex));
+                if (IsSocketDenied(ex)) { Diag("WARN", "下载", "命中 10013，改用 curl 代发"); break; }
             }
         }
 
@@ -650,9 +692,11 @@ public static class MmgConsole
                 if (code == 0 && File.Exists(dest) && new FileInfo(dest).Length > 1024)
                 {
                     netRoute = "curl 代发（" + cand[0] + "）";
+                    Diag("INFO", "下载", "curl 代发 " + cand[0] + " 成功，" + new FileInfo(dest).Length + " 字节");
                     return true;
                 }
                 err = (err == null ? "" : err + " / ") + "curl " + cand[0] + ": " + Truncate(Tail(outp, 2), 180);
+                Diag("ERROR", "下载", "curl 代发 " + cand[0] + " 失败: " + Truncate(Tail(outp, 3), 300));
             }
             catch (Exception ex) { err = (err == null ? "" : err + " / ") + "curl " + cand[0] + ": " + ex.Message; }
         }
@@ -721,6 +765,7 @@ public static class MmgConsole
     static bool AutoProvision()
     {
         Console.WriteLine();
+        DiagSep("一键准备运行环境");
         Console.WriteLine("  [1/3] 准备 uv ...");
         if (!UvOk())
         {
@@ -733,6 +778,7 @@ public static class MmgConsole
             if (!DownloadFile("https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip", zip, out lastErr))
             {
                 Console.WriteLine("  下载失败：" + lastErr);
+                Diag("ERROR", "准备", "uv 下载失败: " + lastErr);
                 Console.WriteLine("  可手动下载上面这个 zip，解压出的 uv.exe 放到: " + target);
                 PrintEnvManualSteps();
                 return false;
@@ -768,6 +814,7 @@ public static class MmgConsole
             if (rc2 != 0)
             {
                 Console.WriteLine("  Python 3.13 安装失败（退出码 " + rc2 + "）：" + Truncate(Tail(outp2, 8), 600));
+                Diag("ERROR", "准备", "uv python install 3.13 失败 rc=" + rc2 + "\n" + Tail(outp2, 12));
                 PrintEnvManualSteps();
                 return false;
             }
@@ -788,14 +835,17 @@ public static class MmgConsole
             Console.WriteLine();
             Console.WriteLine("  uv 这条路走不通（常见原因：杀软/系统策略拦了 uv.exe 的联网，报 os error 10013 或 tunnel error）。");
             Console.WriteLine("  改用系统 Python + 独立 venv 走 pip ...");
+            Diag("WARN", "准备", "uv 安装网关失败，降级到 venv + pip");
             installed = InstallViaVenv(null);
         }
         if (!installed)
         {
             Console.WriteLine("  网关安装失败。请检查网络后重试 [6]，或按下述命令手动执行。");
+            Diag("ERROR", "准备", "两条路线均失败，环境未就绪");
             PrintEnvManualSteps();
             return false;
         }
+        Diag("INFO", "准备", "网关安装成功: " + mmgPath);
 
         EnvProblems(true);
         currentVersion = ReadCurrentVersion();
@@ -883,6 +933,7 @@ public static class MmgConsole
                 return true;
             }
             Console.WriteLine("  本轮失败（退出码 " + rc + "）：" + Truncate(Tail(outp, 6), 600));
+            Diag("ERROR", "准备", "pip 第 " + i + " 轮失败 rc=" + rc + "\n" + Tail(outp, 12));
             if (i < 3) { Console.WriteLine("  等待 5 秒后重试 ..."); Thread.Sleep(5000); }
         }
         return false;
@@ -1234,6 +1285,8 @@ public static class MmgConsole
         BuildProxyCandidates();
         lastNetError = null;
         bool denied = false;
+        DiagSep("网络请求 " + url);
+        Diag("INFO", "网络", "候选出口 " + proxyCandidates.Count + " 个: " + ProxyListText());
 
         // 第一轮：本进程自己发（直连 → 各代理）
         foreach (string[] cand in proxyCandidates)
@@ -1252,13 +1305,20 @@ public static class MmgConsole
                 {
                     string body = sr.ReadToEnd();
                     netRoute = cand[0];
+                    Diag("INFO", "网络", "本程序 " + cand[0] + " 成功，" + body.Length + " 字符");
                     return body;
                 }
             }
             catch (Exception ex)
             {
                 lastNetError = cand[0] + ": " + RootMessage(ex);
-                if (IsSocketDenied(ex)) { denied = true; break; }   // 换代理也没用，直接换进程
+                Diag("ERROR", "网络", "本程序 " + cand[0] + " 失败: " + RootMessage(ex));
+                if (IsSocketDenied(ex))
+                {
+                    denied = true;
+                    Diag("WARN", "网络", "命中 10013（本进程 socket 被拒），停止换代理，改用外部进程代发");
+                    break;
+                }
             }
         }
 
@@ -1279,13 +1339,32 @@ public static class MmgConsole
             if (code == 0 && outp != null && outp.Trim().Length > 0)
             {
                 netRoute = "powershell 代发";
+                Diag("INFO", "网络", "powershell 代发成功，" + outp.Length + " 字符");
                 return outp;
             }
             lastNetError = (lastNetError == null ? "" : lastNetError + " / ") + "powershell: " + Truncate(Tail(outp, 2), 160);
+            Diag("ERROR", "网络", "powershell 代发失败: " + Truncate(Tail(outp, 3), 300));
         }
-        catch (Exception ex) { lastNetError = (lastNetError == null ? "" : lastNetError + " / ") + "powershell: " + ex.Message; }
+        catch (Exception ex)
+        {
+            lastNetError = (lastNetError == null ? "" : lastNetError + " / ") + "powershell: " + ex.Message;
+            Diag("ERROR", "网络", "powershell 代发异常: " + ex.Message);
+        }
 
+        Diag("ERROR", "网络", "全部出口均失败: " + url);
         return null;
+    }
+
+    static string ProxyListText()
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < proxyCandidates.Count; i++)
+        {
+            if (i > 0) sb.Append(" | ");
+            sb.Append(proxyCandidates[i][0]);
+            if (proxyCandidates[i][1].Length > 0) sb.Append("(").Append(proxyCandidates[i][1]).Append(")");
+        }
+        return sb.ToString();
     }
 
     static string HttpGetViaCurl(string url, bool denied)
@@ -1308,11 +1387,17 @@ public static class MmgConsole
                 {
                     netRoute = "curl 代发（" + cand[0] + "）";
                     if (denied) netRouteNote = "本程序联网被系统策略拒绝，已改用系统 curl 代发";
+                    Diag("INFO", "网络", "curl 代发 " + cand[0] + " 成功，" + outp.Length + " 字符");
                     return outp;
                 }
                 lastNetError = "curl " + cand[0] + ": " + Truncate(Tail(outp, 2), 160);
+                Diag("ERROR", "网络", "curl 代发 " + cand[0] + " 失败: " + Truncate(Tail(outp, 3), 300));
             }
-            catch (Exception ex) { lastNetError = "curl " + cand[0] + ": " + ex.Message; }
+            catch (Exception ex)
+            {
+                lastNetError = "curl " + cand[0] + ": " + ex.Message;
+                Diag("ERROR", "网络", "curl 代发 " + cand[0] + " 异常: " + ex.Message);
+            }
         }
         return null;
     }
@@ -1461,6 +1546,7 @@ public static class MmgConsole
 
     static bool UpgradeCore(string knownTarget)
     {
+        DiagSep("升级流程");
         currentVersion = ReadCurrentVersion();
         string latest;
         bool preConfirmed = !string.IsNullOrEmpty(knownTarget);
@@ -1478,6 +1564,7 @@ public static class MmgConsole
             }
         }
         Console.WriteLine("  当前版本: " + currentVersion + "    最新版本: " + latest);
+        Diag("INFO", "升级", currentVersion + " → " + latest + "（模式: " + (HasRepo() ? "git 标签" : "PyPI") + "）");
         if (currentVersion != "(未知)" && CompareVersion(latest, currentVersion) <= 0)
         {
             Console.WriteLine("  已是最新版本，无需升级。");
@@ -1574,6 +1661,7 @@ public static class MmgConsole
         if (!StartService())
         {
             Console.WriteLine("  启动失败，正在回滚 ...");
+            Diag("ERROR", "升级", "升级后启动失败，触发回滚");
             Rollback(oldHead, backup);
             return false;
         }
@@ -1631,11 +1719,13 @@ public static class MmgConsole
         if (StartService())
         {
             Console.WriteLine("  回滚完成：" + currentVersion + "（数据库与配置已还原为升级前状态）");
+            Diag("WARN", "升级", "回滚完成，版本回到 " + currentVersion);
             Console.WriteLine("  数据备份仍保留在: " + backup);
         }
         else
         {
             Console.WriteLine("  回滚后仍启动失败，请手动检查 data\\logs\\console 下最新日志。");
+            Diag("FATAL", "升级", "回滚后仍启动失败，需人工介入；诊断日志 " + diagLogPath);
         }
     }
 
@@ -1835,6 +1925,9 @@ public static class MmgConsole
         Console.WriteLine(attempt > 1
             ? "  正在启动 mmg serve（第 " + attempt + " 次）..."
             : "  正在启动 mmg serve ...");
+        DiagSep("启动服务 第 " + attempt + "/" + StartAttempts + " 次");
+        Diag("INFO", "启动", "mmg=" + mmgPath + "  cwd=" + homeDir + "  " + host + ":" + port + "  DATA_DIR=" + dataDir);
+        Diag("INFO", "启动", "服务日志将写入 " + (logPath ?? "(不可写，改为直接拉起)"));
 
         // 关键：服务的 stdout/stderr 用文件重定向，绝不接成控制台自己的管道。
         // 否则控制台一退出，管道断开，服务写日志时直接崩掉（表现为退出控制台后服务莫名消失）。
@@ -1884,6 +1977,7 @@ public static class MmgConsole
         if (ready)
         {
             Console.WriteLine("  启动成功  用时 " + (sw.ElapsedMilliseconds / 1000.0).ToString("0.0") + " 秒  →  " + publicUrl);
+            Diag("INFO", "启动", "就绪，用时 " + sw.ElapsedMilliseconds + "ms，监听 PID " + Join(ListenerPids()) + "，日志 " + logPath);
             PrintStatus();
             CloseConsoleLog();
             return 0;
@@ -1894,17 +1988,22 @@ public static class MmgConsole
             int exitCode = -1;
             try { exitCode = child.ExitCode; } catch { }
             Console.WriteLine("  启动失败：mmg 进程已退出（退出码 " + exitCode + "）。");
+            Diag("ERROR", "启动", "mmg 进程退出，退出码 " + exitCode + "，日志 " + logPath);
+            string tailText = ReadLogSafe(logPath);
+            if (tailText != null) Diag("ERROR", "启动", "服务日志尾部:\n" + Tail(tailText, 20));
             ShowLogTail(logPath);
             string text = ReadLogSafe(logPath);
             CloseConsoleLog();
             if (ContainsFileLockSignature(text))
             {
                 Console.WriteLine("  诊断：这是 DLL/文件被占用导致的导入失败（杀软实时防护窗口），属瞬时故障。");
+                Diag("WARN", "启动", "命中文件占用/DLL 导入失败特征，判为杀软瞬时故障");
             }
             return 2;
         }
 
         Console.WriteLine("  等待 120 秒仍未见 /healthz 通过，进程仍在运行。");
+        Diag("WARN", "启动", "120 秒超时，进程仍在，端口通=" + IsPortOpen());
         if (IsPortOpen()) Console.WriteLine("  端口已通，但健康检查未通过，可稍后按 R 刷新。");
         ShowLogTail(logPath);
         CloseConsoleLog();
@@ -1982,6 +2081,7 @@ public static class MmgConsole
         foreach (int pid in ProcessesByName("mmg.exe"))
         {
             Console.WriteLine("  停止 mmg.exe PID " + pid);
+            Diag("INFO", "停止", "KillTree mmg.exe PID " + pid);
             KillTree(pid);
             any = true;
         }
@@ -2007,9 +2107,11 @@ public static class MmgConsole
         if (IsPortOpen())
         {
             Console.WriteLine("  端口仍未释放，可能还有别的进程占用。");
+            Diag("ERROR", "停止", "端口 " + port + " 15 秒后仍被占用，PID " + Join(ListenerPids()));
             return false;
         }
         Console.WriteLine("  服务已停止，端口 " + port + " 已释放。");
+        Diag("INFO", "停止", "完成，端口 " + port + " 已释放");
 
         if (File.Exists(stateFile))
         {
@@ -2031,9 +2133,125 @@ public static class MmgConsole
 
     // ---------- 命令执行 ----------
 
+    // ---------- 全链路诊断日志 ----------
+    // 控制台的每个判断、每次外部命令、每个网络出口的成败都落盘，便于事后排查。
+    // 文件：<data>\logs\console\console-YYYYMMDD.log（按天追加）
+
+    static void DiagInit()
+    {
+        if (diagLogPath != null) return;
+        string dir = consoleLogDir;
+        if (string.IsNullOrEmpty(dir))
+        {
+            try
+            {
+                string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                dir = Path.Combine(Path.Combine(profile, ".mcp-manager"), "logs");
+            }
+            catch { dir = projectDir; }
+        }
+        try
+        {
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            diagLogPath = Path.Combine(dir, "console-" + DateTime.Now.ToString("yyyyMMdd") + ".log");
+        }
+        catch { diagLogPath = null; }
+    }
+
+    static void Diag(string level, string module, string message)
+    {
+        try
+        {
+            DiagInit();
+            if (diagLogPath == null) return;
+            lock (diagLock)
+            {
+                StringBuilder sb = new StringBuilder();
+                if (!diagBannerDone)
+                {
+                    diagBannerDone = true;
+                    sb.AppendLine(new string('=', 78));
+                    sb.AppendLine("MMG 控制台诊断日志  v" + ConsoleVersion + "  机器 " + Environment.MachineName +
+                                  "  用户 " + Environment.UserName);
+                    sb.AppendLine(new string('=', 78));
+                }
+                if (message != null && message.IndexOf('\n') >= 0)
+                {
+                    string[] lines = message.Replace("\r\n", "\n").Split('\n');
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        if (lines[i].Trim().Length == 0) continue;
+                        sb.AppendLine(Stamp(level, module) + (i == 0 ? "" : "  | ") + lines[i].TrimEnd());
+                    }
+                }
+                else
+                {
+                    sb.AppendLine(Stamp(level, module) + (message ?? ""));
+                }
+                File.AppendAllText(diagLogPath, sb.ToString(), new UTF8Encoding(false));
+            }
+        }
+        catch { }
+    }
+
+    static string Stamp(string level, string module)
+    {
+        return "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] [" + level.PadRight(5) + "] [" + module + "] ";
+    }
+
+    static void DiagSep(string title)
+    {
+        try
+        {
+            DiagInit();
+            if (diagLogPath == null) return;
+            lock (diagLock)
+            {
+                File.AppendAllText(diagLogPath,
+                    new string('-', 78) + Environment.NewLine +
+                    Stamp("INFO", "环节") + title + Environment.NewLine,
+                    new UTF8Encoding(false));
+            }
+        }
+        catch { }
+    }
+
+    static void ShowDiagLog()
+    {
+        DiagInit();
+        Console.WriteLine();
+        if (diagLogPath == null || !File.Exists(diagLogPath))
+        {
+            Console.WriteLine("  诊断日志暂不可写（数据目录无法创建）。");
+            return;
+        }
+        Console.WriteLine("  诊断日志: " + diagLogPath);
+        try
+        {
+            string[] all = File.ReadAllLines(diagLogPath, Encoding.UTF8);
+            Console.WriteLine("  共 " + all.Length + " 行，以下是最后 40 行：");
+            Console.WriteLine(new string('-', 60));
+            int from = Math.Max(0, all.Length - 40);
+            for (int i = from; i < all.Length; i++) Console.WriteLine("  " + all[i]);
+            Console.WriteLine(new string('-', 60));
+        }
+        catch (Exception ex) { Console.WriteLine("  读取失败: " + ex.Message); }
+        Console.WriteLine();
+        Console.Write("  用记事本打开完整日志？(y/N): ");
+        string a = Console.ReadLine();
+        if (a != null && a.Trim().Equals("y", StringComparison.OrdinalIgnoreCase))
+        {
+            try { Process.Start("notepad.exe", "\"" + diagLogPath + "\""); }
+            catch (Exception ex) { Console.WriteLine("  打开失败: " + ex.Message); }
+        }
+    }
+
     static string Run(string exe, string[] args, string workDir, out int exitCode, int timeoutMs)
     {
         exitCode = -1;
+        string cmdLine = Path.GetFileName(exe) + " " + BuildArgs(args);
+        Stopwatch sw = Stopwatch.StartNew();
+        Diag("DEBUG", "命令", "执行 " + Truncate(cmdLine, 400) + (workDir != null ? "   (cwd=" + workDir + ")" : ""));
         try
         {
             ProcessStartInfo psi = new ProcessStartInfo(exe, BuildArgs(args));
@@ -2059,16 +2277,24 @@ public static class MmgConsole
             {
                 try { p.Kill(); } catch { }
                 exitCode = -2;
+                Diag("ERROR", "命令", Path.GetFileName(exe) + " 超时 " + timeoutMs + "ms 被终止");
             }
             else
             {
                 p.WaitForExit();
                 exitCode = p.ExitCode;
             }
-            lock (buffer) { return buffer.ToString(); }
+            string result;
+            lock (buffer) { result = buffer.ToString(); }
+            string level = exitCode == 0 ? "DEBUG" : "ERROR";
+            Diag(level, "命令", Path.GetFileName(exe) + " 退出码=" + exitCode + "  耗时=" + sw.ElapsedMilliseconds + "ms");
+            if (exitCode != 0 && result != null && result.Trim().Length > 0)
+                Diag(level, "命令", "输出尾部:\n" + Tail(result, 12));
+            return result;
         }
         catch (Exception ex)
         {
+            Diag("ERROR", "命令", "无法执行 " + exe + ": " + ex.Message);
             return "  无法执行 " + exe + ": " + ex.Message;
         }
     }
