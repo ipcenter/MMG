@@ -14,3 +14,9 @@ example/
 .code-review-graph/
 .superpowers/
 .playwright-mcp/
+
+# 本地开发笔记，公开库私有库都不上传
+开发备忘录.md
+
+# 覆盖运行中 exe 时留下的临时改名
+MMG控制台.old.exe

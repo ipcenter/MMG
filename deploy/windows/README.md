@@ -9,10 +9,47 @@
 
 | 文件 | 作用 |
 |---|---|
+| `../..\MMG控制台.exe` | **绿色版控制台（v1.0.0，单文件免安装）**：启停、检查更新+一键升级、自启开关，输出红绿黄配色 |
+| `MmgConsole.cs` | 控制台 C# 源码（UTF-8 BOM，无第三方依赖，用系统自带 csc 编译） |
+| `build-console.ps1` | 编译控制台：自动带 `MMG.ico` 图标、自动补 BOM、目标被占用时改名替换 |
+| `MMG.ico` / `MMG-logo.png` | 控制台图标（16~256 七种尺寸）与 512px 标志图 |
 | `manage.ps1` | 交互式主菜单：配置管理 / 服务管理 / 直接启动（中文 UI，带 UTF-8 BOM） |
-| `mmg-daemon.ps1` | 守护脚本：while(true) 拉 `mmg serve`，非 0 退出 10 秒后重启，输出全部丢弃 |
+| `mmg-daemon.ps1` | 守护脚本：单实例守护 `mmg serve`，异常退出按 5/10/20/30/60 秒退避重启，日志落 `%USERPROFILE%\.mcp-manager\daemon.log` |
+| `.mmg-user-stop` | 用户在控制台点「停止服务」时写入的标记，守护见到即退出、不自动拉起 |
 | `.env` | 配置文件（由 manage.ps1 生成/编辑，KEY=VALUE，无 `MCP_MANAGER_` 前缀） |
 | `README.md` | 本文档 |
+
+## MMG 控制台（绿色版）
+
+双击仓库根目录的 `MMG控制台.exe` 即用：单文件、免安装、不写系统目录，删掉就是卸载（唯一的注册表痕迹是 `[5] 自启设置` 主动写入的 HKCU Run 项）。
+
+```
+==================================================
+   MCP Manager Gateway 控制台  v1.0.0  绿色版
+   地址: http://127.0.0.1:8765
+   数据: <数据目录>
+==================================================
+   状态: 运行中  (监听 PID 1234, 健康)      ← 绿色=健康 / 黄=端口通但 /healthz 未过 / 红=已停止
+   版本: 1.6.9
+   自启: 已开启（登录时自动启动）
+
+  [1] 启动服务
+  [2] 停止服务
+  [3] 检查新版本（含更新说明，可直接升级）
+  [4] 升级到最新版本
+  [5] 自启设置（开 / 关）
+  [R] 刷新状态
+  [0] 退出
+```
+
+- **[3] 检查新版本**：命中新版本后先打印更新说明（GitHub Release 正文 → 附注标签 → 提交列表三级回退），再询问是否立即升级，答 y 不再二次确认。
+- **[4] 升级到最新版本**：停服 → 备份 `data` → 快进标签 → `uv tool install --force` → 拉起；失败自动回滚代码**并把 data 还原回备份**（含清理 sqlite 的 `-wal`/`-shm`）。
+- 启动失败若命中 `DLL load failed` / `另一个程序正在使用此文件`，会提示这是杀软实时防护窗口造成的瞬时独占，并把项目目录与 `%APPDATA%\uv\tools` 加白名单作为修复方向。
+- 命令行模式：`/status`、`/start`、`/stop`、`/check`、`/upgrade`、`/autostart [on|off]`、`/version`。
+- 日志：服务启动/崩溃见 `data\logs\console\mmg-*.log`，升级过程见 `upgrade-*.log`，守护见 `%USERPROFILE%\.mcp-manager\daemon.log`，mmg 子进程输出见同目录 `mmg-serve.out.log` / `mmg-serve.err.log`。
+- 重新编译：`powershell -ExecutionPolicy Bypass -File deploy\windows\build-console.ps1`（需要系统自带 .NET Framework 4 的 `csc.exe`，不依赖 IDE）。
+
+> 注：控制台本身免安装，但它拉起的是 `mmg`，所以运行前仍需 `uv tool install --editable . --python 3.13` 安装服务端。控制台版本（v1.0.0）与服务端版本（1.6.9）各自独立演进。
 
 ## 启动管理脚本
 

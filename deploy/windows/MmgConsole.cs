@@ -1,0 +1,1490 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Management;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using Microsoft.Win32;
+
+public static class MmgConsole
+{
+    static string projectDir;
+    static string envFile;
+    static string stateFile;
+    static string stopFlagPath;
+    static string mmgPath;
+    static string homeDir;
+    static string dataDir;
+    static string consoleLogDir;
+    static string gitExe;
+    static string uvExe;
+    static string currentVersion = "";
+    const string ConsoleVersion = "1.0.0";
+    static string host = "127.0.0.1";
+    static string port = "8765";
+    static string publicUrl = "http://127.0.0.1:8765";
+    static Dictionary<string, string> cfg = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    static readonly object logLock = new object();
+    static StreamWriter consoleLog;
+
+    public static int Main(string[] args)
+    {
+        try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        Init();
+        string mode = args.Length > 0 ? args[0].TrimStart('-', '/').ToLowerInvariant() : "";
+        if (mode == "version") { Console.WriteLine(ConsoleVersion); return 0; }
+        if (mode == "status") { ShowHeader(); PrintStatus(); Console.WriteLine(); Console.WriteLine("按回车退出..."); Console.ReadLine(); return 0; }
+        if (mode == "start") { return StartService() ? 0 : 1; }
+        if (mode == "stop") { return StopService() ? 0 : 1; }
+        if (mode == "check") { Console.WriteLine(); ShowHeader(); PrintStatus(); Console.WriteLine(); return CheckUpdates() ? 0 : 1; }
+        if (mode == "upgrade") { Console.WriteLine(); ShowHeader(); return Upgrade() ? 0 : 1; }
+        if (mode == "autostart")
+        {
+            string arg = args.Length > 1 ? args[1].TrimStart('-', '/').ToLowerInvariant() : "";
+            ShowHeader();
+            PrintStatus();
+            Console.WriteLine();
+            bool ok = true;
+            if (arg == "on" || arg == "enable" || arg == "1") ok = EnableAutostart();
+            else if (arg == "off" || arg == "disable" || arg == "0") ok = DisableAutostart();
+            else
+            {
+                Console.WriteLine("  当前自启: " + (AutostartEnabled() ? "已开启" : "未开启"));
+                Console.WriteLine("  用法: MMG控制台.exe /autostart on|off");
+            }
+            return ok ? 0 : 1;
+        }
+        return Menu();
+    }
+
+    static void Init()
+    {
+        projectDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+        envFile = Path.Combine(projectDir, "deploy\\windows\\.env");
+        stateFile = Path.Combine(projectDir, "deploy\\windows\\.mmg-instance.json");
+        stopFlagPath = Path.Combine(projectDir, "deploy\\windows\\.mmg-user-stop");
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        mmgPath = Path.Combine(profile, ".local\\bin\\mmg.exe");
+        homeDir = Path.Combine(profile, ".mcp-manager");
+        gitExe = FindGit();
+        uvExe = FindUv();
+        LoadEnv();
+        dataDir = cfg.ContainsKey("DATA_DIR") && cfg["DATA_DIR"].Length > 0
+            ? cfg["DATA_DIR"].Replace('/', '\\').TrimEnd('\\')
+            : Path.Combine(projectDir, "data");
+        consoleLogDir = Path.Combine(dataDir, "logs", "console");
+        currentVersion = ReadCurrentVersion();
+    }
+
+    static string FindGit()
+    {
+        string[] fixedPaths = new string[]
+        {
+            @"C:\Program Files\Git\cmd\git.exe",
+            @"C:\Program Files (x86)\Git\cmd\git.exe",
+            @"E:\Program Files (x86)\Git\cmd\git.exe",
+            @"E:\Program Files\Git\cmd\git.exe"
+        };
+        foreach (string p in fixedPaths) if (File.Exists(p)) return p;
+        string fromPath = SearchPath("git.exe");
+        return fromPath != null ? fromPath : "git";
+    }
+
+    static string FindUv()
+    {
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string[] fixedPaths = new string[]
+        {
+            @"E:\AI\AiPyPro\resources\app.asar.unpacked\resources\bin\uv.exe",
+            Path.Combine(profile, ".local\\bin\\uv.exe"),
+            Path.Combine(profile, ".cargo\\bin\\uv.exe")
+        };
+        foreach (string p in fixedPaths) if (File.Exists(p)) return p;
+        string fromPath = SearchPath("uv.exe");
+        return fromPath != null ? fromPath : "uv";
+    }
+
+    static string SearchPath(string fileName)
+    {
+        try
+        {
+            string[] dirs = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';');
+            foreach (string d in dirs)
+            {
+                if (d.Trim().Length == 0) continue;
+                string candidate = Path.Combine(d.Trim(), fileName);
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    static string ReadCurrentVersion()
+    {
+        int code = -1;
+        string fromCli = Run(mmgPath, new string[] { "--version" }, null, out code, 20000);
+        if (fromCli != null && code == 0)
+        {
+            Match m = Regex.Match(fromCli, @"(\d+\.\d+\.\d+)");
+            if (m.Success) return m.Groups[1].Value;
+        }
+        try
+        {
+            string pyproject = Path.Combine(projectDir, "pyproject.toml");
+            if (File.Exists(pyproject))
+            {
+                foreach (string line in File.ReadAllLines(pyproject, Encoding.UTF8))
+                {
+                    Match m = Regex.Match(line.Trim(), "^version\\s*=\\s*[\"'](\\d+\\.\\d+\\.\\d+)");
+                    if (m.Success) return m.Groups[1].Value;
+                }
+            }
+        }
+        catch { }
+        return "(未知)";
+    }
+
+    static bool IsQuoted(string value)
+    {
+        if (value == null || value.Length < 2) return false;
+        char first = value[0];
+        char last = value[value.Length - 1];
+        return (first == '"' && last == '"') || (first == '\'' && last == '\'');
+    }
+
+    static void LoadEnv()
+    {
+        if (!File.Exists(envFile)) return;
+        foreach (string raw in File.ReadAllLines(envFile, Encoding.UTF8))
+        {
+            string line = raw.TrimStart('\uFEFF').Trim();
+            if (line.Length == 0 || line.StartsWith("#")) continue;
+            int idx = line.IndexOf('=');
+            if (idx <= 0) continue;
+            string key = line.Substring(0, idx).Trim();
+            string val = line.Substring(idx + 1).Trim();
+            if (IsQuoted(val)) val = val.Substring(1, val.Length - 2);
+            cfg[key] = val;
+        }
+        if (cfg.ContainsKey("HOST") && cfg["HOST"].Length > 0) host = cfg["HOST"];
+        if (cfg.ContainsKey("PORT") && cfg["PORT"].Length > 0) port = cfg["PORT"];
+        if (cfg.ContainsKey("PUBLIC_URL") && cfg["PUBLIC_URL"].Length > 0) publicUrl = cfg["PUBLIC_URL"];
+        else publicUrl = "http://" + host + ":" + port;
+    }
+
+    static int Menu()
+    {
+        while (true)
+        {
+            ShowHeader();
+            PrintStatus();
+            Console.WriteLine();
+            ColorLine("  [1] 启动服务", MenuColor);
+            ColorLine("  [2] 停止服务", MenuColor);
+            ColorLine("  [3] 检查新版本（含更新说明，可直接升级）", MenuColor);
+            ColorLine("  [4] 升级到最新版本", MenuColor);
+            ColorLine("  [5] 自启设置（开 / 关）", MenuColor);
+            ColorLine("  [R] 刷新状态", MenuColor);
+            ColorLine("  [0] 退出", MenuColor);
+            Console.WriteLine();
+            ColorWrite("  请选择: ", MenuColor);
+            string input = Console.ReadLine();
+            if (input == null) return 0;
+            input = input.Trim();
+            if (input == "0" || input.Equals("q", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (input == "1") StartService();
+            else if (input == "2") StopService();
+            else if (input == "3") { Console.WriteLine(); CheckUpdates(); }
+            else if (input == "4") Upgrade();
+            else if (input == "5") { Console.WriteLine(); AutostartMenu(); }
+            else if (input.Equals("r", StringComparison.OrdinalIgnoreCase) || input.Length == 0) continue;
+            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、R 或 0。"); Thread.Sleep(800); }
+        }
+    }
+
+    static void ShowHeader()
+    {
+        Console.WriteLine();
+        Console.WriteLine("==================================================");
+        Console.WriteLine("   MCP Manager Gateway 控制台  v" + ConsoleVersion + "  绿色版");
+        Console.WriteLine("   地址: " + publicUrl);
+        Console.WriteLine("   数据: " + dataDir);
+        Console.WriteLine("==================================================");
+    }
+
+    static void PrintStatus()
+    {
+        int[] pids = ListenerPids();
+        bool running = pids.Length > 0 || IsPortOpen();
+        if (running)
+        {
+            bool healthy = HealthOk();
+            string health = healthy ? "健康" : "端口通但 /healthz 未通过";
+            ColorLine("   状态: 运行中  (监听 PID " + Join(pids) + ", " + health + ")",
+                      healthy ? OkColor : WarnColor);
+            try { Console.Title = "MCP Manager Gateway 控制台 - 运行中"; } catch { }
+        }
+        else
+        {
+            ColorLine("   状态: 已停止", StoppedColor);
+            try { Console.Title = "MCP Manager Gateway 控制台 - 已停止"; } catch { }
+        }
+        Console.WriteLine("   版本: " + currentVersion);
+        int daemon = ReadDaemonPid();
+        if (daemon > 0) Console.WriteLine("   守护: PID " + daemon + (ProcessExists(daemon) ? "（存活）" : "（已失效，残留记录）"));
+        Console.WriteLine("   自启: " + (AutostartEnabled() ? "已开启（登录时自动启动）" : "未开启"));
+    }
+
+    // ---------- 配色 ----------
+
+    const ConsoleColor MenuColor = ConsoleColor.Yellow;     // 菜单项
+    const ConsoleColor OkColor = ConsoleColor.Green;        // 运行中且健康
+    const ConsoleColor StoppedColor = ConsoleColor.Red;      // 已停止
+    const ConsoleColor WarnColor = ConsoleColor.Yellow;      // 运行但不健康
+
+    // 输出重定向（管道/日志）时设置前景色会抛异常，这里统一兜底成纯文本
+    static void ColorWrite(string text, ConsoleColor color)
+    {
+        try
+        {
+            ConsoleColor old = Console.ForegroundColor;
+            Console.ForegroundColor = color;
+            Console.Write(text);
+            Console.ForegroundColor = old;
+        }
+        catch { Console.Write(text); }
+    }
+
+    static void ColorLine(string text, ConsoleColor color)
+    {
+        try
+        {
+            ConsoleColor old = Console.ForegroundColor;
+            Console.ForegroundColor = color;
+            Console.WriteLine(text);
+            Console.ForegroundColor = old;
+        }
+        catch { Console.WriteLine(text); }
+    }
+
+    static string Join(int[] arr)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.Length; i++) { if (i > 0) sb.Append(", "); sb.Append(arr[i]); }
+        return sb.Length == 0 ? "?" : sb.ToString();
+    }
+
+    static bool AutostartEnabled()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Run"))
+            {
+                if (key == null) return false;
+                object v = key.GetValue("mmg-gateway");
+                return v != null && v.ToString().Length > 0;
+            }
+        }
+        catch { return false; }
+    }
+
+    const string AutostartKeyPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const string AutostartValueName = "mmg-gateway";
+
+    // 自启项指向守护脚本：登录后由 mmg-daemon.ps1 拉起 mmg serve 并看护
+    static string AutostartCommand()
+    {
+        string script = Path.Combine(projectDir, "deploy\\windows\\mmg-daemon.ps1");
+        string ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
+                                 "WindowsPowerShell\\v1.0\\powershell.exe");
+        if (!File.Exists(ps)) ps = "powershell.exe";
+        return "\"" + ps + "\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script + "\"";
+    }
+
+    static void AutostartMenu()
+    {
+        while (true)
+        {
+            Console.WriteLine("  当前自启: " + (AutostartEnabled() ? "已开启（登录时自动启动）" : "未开启"));
+            Console.WriteLine();
+            Console.WriteLine("  [1] 开启自启");
+            Console.WriteLine("  [2] 关闭自启");
+            Console.WriteLine("  [0] 返回");
+            Console.WriteLine();
+            Console.Write("  请选择: ");
+            string input = (Console.ReadLine() ?? "").Trim();
+            if (input == "1") { EnableAutostart(); Console.WriteLine(); Console.WriteLine("  按回车继续..."); Console.ReadLine(); return; }
+            if (input == "2") { DisableAutostart(); Console.WriteLine(); Console.WriteLine("  按回车继续..."); Console.ReadLine(); return; }
+            if (input == "0" || input.Length == 0) return;
+            Console.WriteLine("  只能输入 1、2 或 0。");
+            Thread.Sleep(800);
+            Console.WriteLine();
+        }
+    }
+
+    static bool EnableAutostart()
+    {
+        string script = Path.Combine(projectDir, "deploy\\windows\\mmg-daemon.ps1");
+        if (!File.Exists(script))
+        {
+            Console.WriteLine("  找不到守护脚本，无法设置自启: " + script);
+            return false;
+        }
+        string cmd = AutostartCommand();
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AutostartKeyPath))
+            {
+                if (key == null) { Console.WriteLine("  无法打开注册表 Run 键。"); return false; }
+                key.SetValue(AutostartValueName, cmd, RegistryValueKind.String);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("  写入注册表失败: " + ex.Message);
+            return false;
+        }
+
+        if (!AutostartEnabled())
+        {
+            Console.WriteLine("  写入后回读失败：多半是 360 等安全软件拦截了开机启动项。");
+            Console.WriteLine("  请把本程序加入 360 信任后再试。");
+            return false;
+        }
+        Console.WriteLine("  已开启自启（HKCU\\...\\Run\\" + AutostartValueName + "）");
+        Console.WriteLine("    " + cmd);
+        Console.WriteLine();
+        Console.WriteLine("  说明：下次登录 Windows 时由守护脚本拉起服务，崩溃后自动重拉。");
+        Console.WriteLine("  当前服务若是控制台手动启动的，两者不会冲突（守护发现端口已占用会等待）。");
+        return true;
+    }
+
+    static bool DisableAutostart()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AutostartKeyPath, true))
+            {
+                if (key != null) key.DeleteValue(AutostartValueName, false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("  删除注册表项失败: " + ex.Message);
+            return false;
+        }
+        if (AutostartEnabled())
+        {
+            Console.WriteLine("  删除后回读仍存在，可能被安全软件保护，请手动在注册表删除。");
+            return false;
+        }
+        Console.WriteLine("  已关闭自启（下次登录不再自动启动）。");
+        Console.WriteLine("  注意：正在运行的守护进程不会因此停止，需要停服请用 [2]。");
+        return true;
+    }
+
+    // ---------- 版本检查 ----------
+
+    static string CheckLatestTag()
+    {
+        Console.WriteLine("  正在查询最新版本 ...");
+        string fromGit = LatestFromGit();
+        if (fromGit != null) return fromGit;
+        string fromApi = LatestFromApi();
+        if (fromApi != null) return fromApi;
+        return null;
+    }
+
+    static string LatestFromGit()
+    {
+        int code = -1;
+        string output = Run(gitExe, new string[] { "ls-remote", "--tags", "origin" }, projectDir, out code, 90000);
+        if (output == null || code != 0) return null;
+        string best = null;
+        foreach (string line in output.Split('\n'))
+        {
+            if (line.IndexOf("refs/tags/", StringComparison.Ordinal) < 0) continue;
+            if (line.IndexOf("^{}", StringComparison.Ordinal) >= 0) continue;
+            Match m = Regex.Match(line, "refs/tags/v(\\d+\\.\\d+\\.\\d+)");
+            if (!m.Success) continue;
+            string v = m.Groups[1].Value;
+            if (best == null || CompareVersion(v, best) > 0) best = v;
+        }
+        return best;
+    }
+
+    static string LatestFromApi()
+    {
+        try
+        {
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://api.github.com/repos/eraycc/mcp-manager-gateway/releases/latest");
+            req.UserAgent = "MmgConsole";
+            req.Timeout = 15000;
+            req.ReadWriteTimeout = 15000;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                string body = sr.ReadToEnd();
+                Match m = Regex.Match(body, "\"tag_name\"\\s*:\\s*\"v?(\\d+\\.\\d+\\.\\d+)");
+                if (m.Success) return m.Groups[1].Value;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    static int CompareVersion(string a, string b)
+    {
+        string[] pa = a.Split('.');
+        string[] pb = b.Split('.');
+        int len = Math.Max(pa.Length, pb.Length);
+        for (int i = 0; i < len; i++)
+        {
+            int va = i < pa.Length ? int.Parse(pa[i]) : 0;
+            int vb = i < pb.Length ? int.Parse(pb[i]) : 0;
+            if (va != vb) return va > vb ? 1 : -1;
+        }
+        return 0;
+    }
+
+    static bool CheckUpdates()
+    {
+        currentVersion = ReadCurrentVersion();
+        Console.WriteLine("  当前版本: " + currentVersion);
+        string latest = CheckLatestTag();
+        if (latest == null)
+        {
+            Console.WriteLine("  检查失败：无法访问 GitHub（git 与 API 均失败）。");
+            Console.WriteLine("  可先确认网络/代理，再重试 [3]。");
+            return false;
+        }
+        Console.WriteLine("  最新版本: " + latest);
+        if (currentVersion == "(未知)")
+        {
+            Console.WriteLine("  无法确定当前版本，建议按 [4] 走一次升级。");
+            return false;
+        }
+        if (CompareVersion(latest, currentVersion) <= 0)
+        {
+            Console.WriteLine("  已是最新版本，无需升级。");
+            return true;
+        }
+
+        Console.WriteLine();
+        string notes = FetchReleaseNotes(latest, currentVersion);
+        PrintReleaseNotes(latest, notes);
+
+        Console.WriteLine();
+        Console.Write("  是否现在升级到 v" + latest + "？升级会停服并备份数据。(y/N): ");
+        string answer = (Console.ReadLine() ?? "").Trim().ToLowerInvariant();
+        if (answer != "y" && answer != "yes")
+        {
+            Console.WriteLine("  已放弃升级。稍后可执行 [4] 手动升级。");
+            return true;
+        }
+        Console.WriteLine();
+        return Upgrade(latest);
+    }
+
+    // ---------- 更新说明 ----------
+
+    static string FetchReleaseNotes(string version, string fromVersion)
+    {
+        string fromApi = ReleaseNotesFromApi(version);
+        if (!string.IsNullOrEmpty(fromApi)) return fromApi;
+        return ReleaseNotesFromGit(version, fromVersion);
+    }
+
+    static string ReleaseNotesFromApi(string version)
+    {
+        string[] urls = new string[]
+        {
+            "https://api.github.com/repos/eraycc/mcp-manager-gateway/releases/tags/v" + version,
+            "https://api.github.com/repos/eraycc/mcp-manager-gateway/releases/tags/" + version,
+        };
+        foreach (string url in urls)
+        {
+            string body = HttpGetText(url);
+            if (body == null) continue;
+            if (body.IndexOf("\"Not Found\"", StringComparison.Ordinal) >= 0) continue;
+            string notes = JsonStringField(body, "body");
+            if (notes != null && notes.Trim().Length > 0) return notes.Trim();
+        }
+        string latestBody = HttpGetText("https://api.github.com/repos/eraycc/mcp-manager-gateway/releases/latest");
+        if (latestBody != null)
+        {
+            string tag = JsonStringField(latestBody, "tag_name");
+            if (tag != null && tag.TrimStart('v', 'V') == version)
+            {
+                string notes = JsonStringField(latestBody, "body");
+                if (notes != null && notes.Trim().Length > 0) return notes.Trim();
+            }
+        }
+        return null;
+    }
+
+    static string ReleaseNotesFromGit(string version, string fromVersion)
+    {
+        int code = -1;
+        Run(gitExe, new string[] { "fetch", "--tags", "--prune", "origin" }, projectDir, out code, 120000);
+
+        string content = Run(gitExe, new string[] { "tag", "-l", "--format=%(contents)", "v" + version }, projectDir, out code, 20000);
+        if (code == 0 && content != null && content.Trim().Length > 0) return content.Trim();
+
+        if (fromVersion != null && fromVersion != "(未知)")
+        {
+            string log = Run(gitExe,
+                new string[] { "log", "--no-decorate", "--pretty=format:- %s (%h)", "v" + fromVersion + "..v" + version },
+                projectDir, out code, 30000);
+            if (code == 0 && log != null && log.Trim().Length > 0) return log.Trim();
+        }
+        return null;
+    }
+
+    static string HttpGetText(string url)
+    {
+        try
+        {
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.UserAgent = "MmgConsole";
+            req.Accept = "application/vnd.github+json";
+            req.Timeout = 15000;
+            req.ReadWriteTimeout = 15000;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                return sr.ReadToEnd();
+            }
+        }
+        catch { return null; }
+    }
+
+    static string JsonStringField(string json, string field)
+    {
+        if (json == null) return null;
+        Match m = Regex.Match(json, "\"" + Regex.Escape(field) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+        if (!m.Success) return null;
+        return UnescapeJson(m.Groups[1].Value);
+    }
+
+    static string UnescapeJson(string s)
+    {
+        if (s == null) return null;
+        StringBuilder sb = new StringBuilder(s.Length);
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (c != '\\' || i + 1 >= s.Length) { sb.Append(c); continue; }
+            char n = s[++i];
+            switch (n)
+            {
+                case 'n': sb.Append('\n'); break;
+                case 'r': sb.Append('\r'); break;
+                case 't': sb.Append('\t'); break;
+                case 'b': sb.Append('\b'); break;
+                case 'f': sb.Append('\f'); break;
+                case '"': sb.Append('"'); break;
+                case '\\': sb.Append('\\'); break;
+                case '/': sb.Append('/'); break;
+                case 'u':
+                    if (i + 4 < s.Length)
+                    {
+                        try
+                        {
+                            sb.Append((char)Convert.ToInt32(s.Substring(i + 1, 4), 16));
+                            i += 4;
+                            break;
+                        }
+                        catch { }
+                    }
+                    sb.Append("\\u");
+                    break;
+                default: sb.Append(n); break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    static void PrintReleaseNotes(string version, string notes)
+    {
+        Console.WriteLine("  ── v" + version + " 更新说明 ────────────────────────");
+        if (string.IsNullOrEmpty(notes) || notes.Trim().Length == 0)
+        {
+            Console.WriteLine("  （未取到文字说明，可到 GitHub Releases 页面查看）");
+            Console.WriteLine("  ──────────────────────────────────────────────");
+            return;
+        }
+        string[] lines = notes.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        const int MaxLines = 26;
+        int shown = 0;
+        bool blankPending = false;
+        foreach (string raw in lines)
+        {
+            string line = raw.Trim();
+            if (line.Length == 0)
+            {
+                if (shown > 0) blankPending = true;
+                continue;
+            }
+            if (shown >= MaxLines)
+            {
+                Console.WriteLine("  ... 说明较长，其余请见 GitHub Releases");
+                break;
+            }
+            if (blankPending) { Console.WriteLine(); blankPending = false; }
+            line = line.Replace("**", "").Replace("`", "");
+            if (Regex.IsMatch(line, "^#{1,6}"))
+            {
+                line = "▸ " + Regex.Replace(line, "^#{1,6}\\s*", "");
+            }
+            else if (Regex.IsMatch(line, "^[-*+]\\s"))
+            {
+                line = "   • " + line.Substring(2).Trim();
+            }
+            else if (Regex.IsMatch(line, "^\\d+[.)]\\s"))
+            {
+                line = "   " + line;
+            }
+            else
+            {
+                line = "  " + line;
+            }
+            Console.WriteLine(line);
+            shown++;
+        }
+        Console.WriteLine("  ──────────────────────────────────────────────");
+    }
+
+    // ---------- 升级 ----------
+
+    static bool Upgrade()
+    {
+        return Upgrade(null);
+    }
+
+    // knownTarget 非空表示用户已在 [3] 中看过更新说明并确认，跳过二次询问
+    static bool Upgrade(string knownTarget)
+    {
+        StreamWriter logWriter = null;
+        TextWriter originalOut = Console.Out;
+        string logPath = null;
+        try
+        {
+            try
+            {
+                if (!Directory.Exists(consoleLogDir)) Directory.CreateDirectory(consoleLogDir);
+                logPath = Path.Combine(consoleLogDir, "upgrade-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
+                logWriter = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
+                logWriter.AutoFlush = true;
+                Console.SetOut(new TeeTextWriter(originalOut, logWriter));
+            }
+            catch { logWriter = null; logPath = null; }
+
+            Console.WriteLine("[升级过程开始] " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            bool ok = UpgradeCore(knownTarget);
+            Console.WriteLine("[升级过程结束] 结果=" + (ok ? "成功" : "中止/失败") + "  日志: " + (logPath ?? "(未记录)"));
+            return ok;
+        }
+        finally
+        {
+            try { Console.SetOut(originalOut); } catch { }
+            if (logWriter != null) { try { logWriter.Flush(); logWriter.Dispose(); } catch { } }
+        }
+    }
+
+    static bool UpgradeCore(string knownTarget)
+    {
+        currentVersion = ReadCurrentVersion();
+        string latest;
+        bool preConfirmed = !string.IsNullOrEmpty(knownTarget);
+        if (preConfirmed)
+        {
+            latest = knownTarget;
+        }
+        else
+        {
+            latest = CheckLatestTag();
+            if (latest == null)
+            {
+                Console.WriteLine("  检查失败：无法访问 GitHub（git 与 API 均失败），升级中止。");
+                return false;
+            }
+        }
+        Console.WriteLine("  当前版本: " + currentVersion + "    最新版本: " + latest);
+        if (currentVersion != "(未知)" && CompareVersion(latest, currentVersion) <= 0)
+        {
+            Console.WriteLine("  已是最新版本，无需升级。");
+            return true;
+        }
+        if (preConfirmed)
+        {
+            Console.WriteLine("  已确认升级到 v" + latest + "，开始执行。");
+        }
+        else
+        {
+            Console.WriteLine();
+            PrintReleaseNotes(latest, FetchReleaseNotes(latest, currentVersion));
+            Console.WriteLine();
+            Console.Write("  确认升级到 v" + latest + "？升级会停服并备份数据。(y/N): ");
+            string answer = (Console.ReadLine() ?? "").Trim().ToLowerInvariant();
+            if (answer != "y" && answer != "yes") { Console.WriteLine("  已取消，未做任何改动。"); return false; }
+        }
+
+        int rc0 = -1;
+        string oldHead = Run(gitExe, new string[] { "rev-parse", "HEAD" }, projectDir, out rc0, 20000);
+        if (oldHead == null || rc0 != 0) { Console.WriteLine("  读取当前提交失败，升级中止。"); return false; }
+        oldHead = oldHead.Trim();
+
+        StopService();
+
+        string backup = BackupData();
+        if (backup == null)
+        {
+            Console.WriteLine("  备份失败，已中止升级（服务未重启）。请检查磁盘空间与权限。");
+            return false;
+        }
+        Console.WriteLine("  数据已备份到: " + backup);
+
+        Console.WriteLine();
+        Console.WriteLine("  拉取标签 ...");
+        int rc1 = -1;
+        string fetchOut = Run(gitExe, new string[] { "fetch", "--tags", "--prune", "origin" }, projectDir, out rc1, 120000);
+        if (rc1 != 0)
+        {
+            Console.WriteLine("  git fetch 失败：" + Truncate(fetchOut, 300));
+            StartService();
+            return false;
+        }
+
+        Console.WriteLine("  快进到 v" + latest + " ...");
+        int rc2 = -1;
+        string mergeOut = Run(gitExe, new string[] { "merge", "--ff-only", "v" + latest }, projectDir, out rc2, 60000);
+        if (rc2 != 0)
+        {
+            Console.WriteLine("  快进失败（可能有本地改动或分支分叉）：" + Truncate(mergeOut, 300));
+            Console.WriteLine("  服务按原版本重新启动。");
+            StartService();
+            return false;
+        }
+
+        if (!ReinstallTool()) { Rollback(oldHead, backup); return false; }
+
+        currentVersion = ReadCurrentVersion();
+        Console.WriteLine("  工具版本已更新为: " + currentVersion);
+        if (!StartService())
+        {
+            Console.WriteLine("  启动失败，正在回滚 ...");
+            Rollback(oldHead, backup);
+            return false;
+        }
+        Console.WriteLine();
+        Console.WriteLine("  升级完成：" + currentVersion + "  备份: " + backup);
+        return true;
+    }
+
+    static bool ReinstallTool()
+    {
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            Console.WriteLine("  重装工具（第 " + attempt + " 次）...");
+            int code = -1;
+            string outText = Run(uvExe, new string[] { "tool", "install", "--editable", projectDir, "--python", "3.13", "--force" },
+                                projectDir, out code, 300000);
+            if (code == 0)
+            {
+                Console.WriteLine("  " + Tail(outText, 3).Replace("\n", "\n  "));
+                return true;
+            }
+            Console.WriteLine("  本轮重装失败：" + Tail(outText, 8).Replace("\n", "\n  "));
+            if (attempt < 3)
+            {
+                Console.WriteLine("  可能被残留进程占用，等待 5 秒后重试 ...");
+                Thread.Sleep(5000);
+            }
+        }
+        return false;
+    }
+
+    static void Rollback(string oldHead, string backup)
+    {
+        Console.WriteLine();
+        Console.WriteLine("  回滚到升级前提交 " + oldHead.Substring(0, Math.Min(8, oldHead.Length)) + " ...");
+        int rc = -1;
+        Run(gitExe, new string[] { "reset", "--hard", oldHead }, projectDir, out rc, 60000);
+        ReinstallTool();
+        currentVersion = ReadCurrentVersion();
+        Console.WriteLine("  代码已回到 " + currentVersion + "，正在还原升级前的数据 ...");
+        RestoreData(backup);
+        if (StartService())
+        {
+            Console.WriteLine("  回滚完成：" + currentVersion + "（数据库与配置已还原为升级前状态）");
+            Console.WriteLine("  数据备份仍保留在: " + backup);
+        }
+        else
+        {
+            Console.WriteLine("  回滚后仍启动失败，请手动检查 data\\logs\\console 下最新日志。");
+        }
+    }
+
+    // 用备份覆盖 data，保证数据库迁移版本与回滚后的代码一致
+    static void RestoreData(string backup)
+    {
+        if (backup == null || !Directory.Exists(backup))
+        {
+            Console.WriteLine("  未找到数据备份，跳过数据还原（库可能停留在新版本迁移上）。");
+            return;
+        }
+        try
+        {
+            bool hasDb = File.Exists(Path.Combine(backup, "mcp-manager.sqlite"));
+            if (hasDb)
+            {
+                // 先删主库与 WAL/SHM，避免旧库文件残留的 WAL 与新库错配
+                string[] trio = new string[] { "mcp-manager.sqlite", "mcp-manager.sqlite-wal", "mcp-manager.sqlite-shm" };
+                foreach (string name in trio)
+                {
+                    try
+                    {
+                        string target = Path.Combine(dataDir, name);
+                        if (File.Exists(target)) File.Delete(target);
+                    }
+                    catch (Exception ex) { Console.WriteLine("  警告：无法删除 " + name + "：" + ex.Message); }
+                }
+            }
+            CopyDir(backup, dataDir);
+            if (hasDb)
+            {
+                long want = new FileInfo(Path.Combine(backup, "mcp-manager.sqlite")).Length;
+                long got = new FileInfo(Path.Combine(dataDir, "mcp-manager.sqlite")).Length;
+                if (want != got)
+                {
+                    Console.WriteLine("  警告：数据库还原后大小不一致（" + got + " != " + want + "），请手动核对。");
+                    return;
+                }
+            }
+            Console.WriteLine("  数据已还原: " + dataDir);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("  数据还原异常: " + ex.Message);
+            Console.WriteLine("  可手动把 " + backup + " 整个目录覆盖回 data 后再启动。");
+        }
+    }
+
+    static string BackupData()
+    {
+        try
+        {
+            string repoParent = Directory.GetParent(projectDir).FullName;
+            string backupsRoot = Path.Combine(repoParent, "_backups");
+            if (!Directory.Exists(backupsRoot)) Directory.CreateDirectory(backupsRoot);
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string dest = Path.Combine(backupsRoot, "mcp-manager-gateway-data-" + stamp + "-pre" + currentVersion.Replace(".", ""));
+            CopyDir(dataDir, dest);
+            return dest;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("  备份异常: " + ex.Message);
+            return null;
+        }
+    }
+
+    static void CopyDir(string src, string dst)
+    {
+        Directory.CreateDirectory(dst);
+        foreach (string entry in Directory.GetFiles(src))
+        {
+            try { File.Copy(entry, Path.Combine(dst, Path.GetFileName(entry)), true); } catch { }
+        }
+        foreach (string entry in Directory.GetDirectories(src))
+        {
+            CopyDir(entry, Path.Combine(dst, Path.GetFileName(entry)));
+        }
+    }
+
+    // ---------- 启停 ----------
+
+    // 启动重试：uv 重建工具环境后，新落地的 .pyd/DLL 可能被杀软实时防护独占扫描，
+    // 表现为 ImportError: DLL load failed while importing _processors_cy:
+    // 另一个程序正在使用此文件，进程无法访问。该锁几秒即释放，退避重试通常一次就过。
+    const int StartAttempts = 3;
+    const int StartRetryDelaySec = 6;
+
+    static bool StartService()
+    {
+        Console.WriteLine();
+        // 启动即代表"希望服务运行"，清掉上一次停止时留给守护进程的标记
+        try
+        {
+            if (File.Exists(stopFlagPath))
+            {
+                File.Delete(stopFlagPath);
+                Console.WriteLine("  已清除上次留下的守护停止标记。");
+            }
+        }
+        catch { }
+        if (IsPortOpen() || ListenerPids().Length > 0)
+        {
+            Console.WriteLine("  服务已经在运行，无需重复启动。");
+            PrintStatus();
+            return true;
+        }
+        if (!File.Exists(mmgPath))
+        {
+            Console.WriteLine("  找不到 mmg.exe: " + mmgPath);
+            Console.WriteLine("  请先执行: uv tool install --editable . --python 3.13");
+            return false;
+        }
+        try { if (!Directory.Exists(homeDir)) Directory.CreateDirectory(homeDir); } catch { }
+
+        for (int attempt = 1; attempt <= StartAttempts; attempt++)
+        {
+            if (attempt > 1)
+            {
+                if (IsPortOpen() || ListenerPids().Length > 0)
+                {
+                    Console.WriteLine("  服务已在后台就绪，无需继续重试。");
+                    PrintStatus();
+                    return true;
+                }
+                Console.WriteLine("  第 " + (attempt - 1) + " 次启动失败，等待 " + StartRetryDelaySec +
+                                  " 秒后重试（第 " + attempt + "/" + StartAttempts + " 次）...");
+                for (int s = StartRetryDelaySec; s > 0; s--)
+                {
+                    Console.Write("\r  重试倒计时 " + s + " 秒 ...   ");
+                    Thread.Sleep(1000);
+                }
+                Console.Write("\r" + new string(' ', 40) + "\r");
+                if (IsPortOpen() || ListenerPids().Length > 0)
+                {
+                    Console.WriteLine("  服务已在后台就绪，无需继续重试。");
+                    PrintStatus();
+                    return true;
+                }
+            }
+
+            string logPath;
+            int state = StartServiceOnce(attempt, out logPath);
+            if (state == 0) return true;
+            if (state == 1) { PrintStatus(); return true; }
+            if (state == 2) continue;
+            if (state == 3)
+            {
+                Console.WriteLine("  已放弃重试（进程仍在运行但健康检查未过，避免重复拉起）。");
+                return false;
+            }
+            return false;
+        }
+
+        Console.WriteLine("  连续 " + StartAttempts + " 次启动均失败。");
+        Console.WriteLine("  若上面日志是 \"DLL load failed while importing ...\" 或 \"另一个程序正在使用此文件\"，");
+        Console.WriteLine("  说明杀软实时防护在独占扫描刚重建的 site-packages：");
+        Console.WriteLine("    把 " + projectDir + " 与 %APPDATA%\\uv\\tools 加入 360/Defender 白名单后重试。");
+        return false;
+    }
+
+    // 返回值：0=就绪 1=已在运行 2=进程崩溃(可重试) 3=超时(进程仍在) 4=致命(拉不起来)
+    static int StartServiceOnce(int attempt, out string logPathOut)
+    {
+        logPathOut = null;
+
+        SetEnv("HOST", host);
+        SetEnv("PORT", port);
+        SetEnv("PUBLIC_URL", publicUrl);
+        if (cfg.ContainsKey("DATA_DIR")) SetEnv("DATA_DIR", cfg["DATA_DIR"]);
+        if (cfg.ContainsKey("DATABASE_URL")) SetEnv("DATABASE_URL", cfg["DATABASE_URL"]);
+        if (cfg.ContainsKey("COOKIE_SECURE")) SetEnv("COOKIE_SECURE", cfg["COOKIE_SECURE"]);
+        SetEnv("MCP_MANAGER_HOME", homeDir);
+
+        // 让 python 的 stderr 用 UTF-8 输出，否则 traceback 里的中文在日志里是乱码
+        SetEnv("PYTHONIOENCODING", "utf-8");
+
+        string logPath = null;
+        try
+        {
+            if (!Directory.Exists(consoleLogDir)) Directory.CreateDirectory(consoleLogDir);
+            logPath = Path.Combine(consoleLogDir, "mmg-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") +
+                                   (attempt > 1 ? "-retry" + attempt : "") + ".log");
+            consoleLog = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
+            consoleLog.AutoFlush = true;
+        }
+        catch { consoleLog = null; logPath = null; }
+        logPathOut = logPath;
+
+        Console.WriteLine(attempt > 1
+            ? "  正在启动 mmg serve（第 " + attempt + " 次）..."
+            : "  正在启动 mmg serve ...");
+
+        ProcessStartInfo psi = new ProcessStartInfo(mmgPath, "serve");
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.WorkingDirectory = homeDir;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.StandardOutputEncoding = Encoding.UTF8;
+        psi.StandardErrorEncoding = Encoding.UTF8;
+
+        Process child = null;
+        try
+        {
+            child = Process.Start(psi);
+            child.OutputDataReceived += OnOutput;
+            child.ErrorDataReceived += OnOutput;
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
+            Console.WriteLine("  已拉起进程 PID " + child.Id);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("  启动失败: " + ex.Message);
+            CloseConsoleLog();
+            return 4;
+        }
+
+        Stopwatch sw = Stopwatch.StartNew();
+        bool ready = false;
+        while (sw.ElapsedMilliseconds < 120000)
+        {
+            Thread.Sleep(400);
+            if (IsPortOpen() && HealthOk()) { ready = true; break; }
+            if (child.HasExited && !IsPortOpen()) break;
+            Console.Write("\r  等待就绪 ... " + (sw.ElapsedMilliseconds / 1000) + " 秒     ");
+        }
+        Console.Write("\r" + new string(' ', 40) + "\r");
+
+        if (ready)
+        {
+            Console.WriteLine("  启动成功  用时 " + (sw.ElapsedMilliseconds / 1000.0).ToString("0.0") + " 秒  →  " + publicUrl);
+            PrintStatus();
+            CloseConsoleLog();
+            return 0;
+        }
+
+        if (child.HasExited)
+        {
+            int exitCode = -1;
+            try { exitCode = child.ExitCode; } catch { }
+            Console.WriteLine("  启动失败：mmg 进程已退出（退出码 " + exitCode + "）。");
+            ShowLogTail(logPath);
+            string text = ReadLogSafe(logPath);
+            CloseConsoleLog();
+            if (ContainsFileLockSignature(text))
+            {
+                Console.WriteLine("  诊断：这是 DLL/文件被占用导致的导入失败（杀软实时防护窗口），属瞬时故障。");
+            }
+            return 2;
+        }
+
+        Console.WriteLine("  等待 120 秒仍未见 /healthz 通过，进程仍在运行。");
+        if (IsPortOpen()) Console.WriteLine("  端口已通，但健康检查未通过，可稍后按 R 刷新。");
+        ShowLogTail(logPath);
+        CloseConsoleLog();
+        return 3;
+    }
+
+    // 识别"文件被另一进程占用"这一类瞬时故障（ASCII 关键字，不受日志中文乱码影响）
+    static bool ContainsFileLockSignature(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        if (text.IndexOf("DLL load failed", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        if (text.IndexOf("另一个程序正在使用此文件", StringComparison.Ordinal) >= 0) return true;
+        if (text.IndexOf("being used by another process", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        if (text.IndexOf("WinError 32", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        return false;
+    }
+
+    static string ReadLogSafe(string logPath)
+    {
+        if (logPath == null || !File.Exists(logPath)) return null;
+        try { return File.ReadAllText(logPath, Encoding.UTF8); } catch { return null; }
+    }
+
+    static void OnOutput(object sender, DataReceivedEventArgs e)
+    {
+        if (e.Data == null) return;
+        lock (logLock)
+        {
+            if (consoleLog == null) return;
+            try { consoleLog.WriteLine(e.Data); } catch { }
+        }
+    }
+
+    static void CloseConsoleLog()
+    {
+        lock (logLock)
+        {
+            if (consoleLog != null) { try { consoleLog.Flush(); consoleLog.Dispose(); } catch { } consoleLog = null; }
+        }
+    }
+
+    static void ShowLogTail(string logPath)
+    {
+        if (logPath == null || !File.Exists(logPath)) return;
+        Console.WriteLine("  本次启动日志: " + logPath);
+        try
+        {
+            string[] lines = File.ReadAllLines(logPath, Encoding.UTF8);
+            int from = Math.Max(0, lines.Length - 12);
+            Console.WriteLine("  ---- 日志末尾 ----");
+            for (int i = from; i < lines.Length; i++) Console.WriteLine("  " + lines[i]);
+            Console.WriteLine("  ------------------");
+        }
+        catch { }
+    }
+
+    static bool StopService()
+    {
+        bool any = false;
+        Console.WriteLine();
+        // 先落"用户主动停止"标记：万守护进程没被一起杀掉，也不会把服务重新拉起
+        try
+        {
+            File.WriteAllText(stopFlagPath, DateTime.Now.ToString("o"));
+            Console.WriteLine("  已写入守护停止标记（守护进程不会自动重启服务）。");
+        }
+        catch (Exception ex) { Console.WriteLine("  写入守护停止标记失败: " + ex.Message); }
+        int daemon = ReadDaemonPid();
+        if (daemon > 0 && ProcessExists(daemon))
+        {
+            Console.WriteLine("  停止守护进程 PID " + daemon);
+            KillTree(daemon);
+            any = true;
+        }
+        foreach (int pid in ProcessesByName("mmg.exe"))
+        {
+            Console.WriteLine("  停止 mmg.exe PID " + pid);
+            KillTree(pid);
+            any = true;
+        }
+        foreach (int pid in ListenerPids())
+        {
+            Console.WriteLine("  停止端口占用进程 PID " + pid);
+            KillTree(pid);
+            any = true;
+        }
+        foreach (int pid in PythonOfGateway())
+        {
+            Console.WriteLine("  停止 python 服务进程 PID " + pid);
+            KillTree(pid);
+            any = true;
+        }
+        if (!any) Console.WriteLine("  没有发现正在运行的服务。");
+
+        for (int i = 0; i < 15; i++)
+        {
+            Thread.Sleep(1000);
+            if (!IsPortOpen() && ListenerPids().Length == 0) break;
+        }
+        if (IsPortOpen())
+        {
+            Console.WriteLine("  端口仍未释放，可能还有别的进程占用。");
+            return false;
+        }
+        Console.WriteLine("  服务已停止，端口 " + port + " 已释放。");
+
+        if (File.Exists(stateFile))
+        {
+            int dp = ReadDaemonPid();
+            if (dp <= 0 || !ProcessExists(dp))
+            {
+                try
+                {
+                    File.Delete(stateFile);
+                    Console.WriteLine("  已清理残留实例记录 .mmg-instance.json");
+                }
+                catch (Exception ex) { Console.WriteLine("  清理残留记录失败: " + ex.Message); }
+            }
+        }
+        Console.WriteLine("  提示：XMCP 反代若仍监听 192.168.*:" + port + "，此时访问会返回 502。");
+        PrintStatus();
+        return true;
+    }
+
+    // ---------- 命令执行 ----------
+
+    static string Run(string exe, string[] args, string workDir, out int exitCode, int timeoutMs)
+    {
+        exitCode = -1;
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(exe, BuildArgs(args));
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            if (workDir != null) psi.WorkingDirectory = workDir;
+
+            StringBuilder buffer = new StringBuilder();
+            Process p = Process.Start(psi);
+            DataReceivedEventHandler handler = (s, e) =>
+            {
+                if (e.Data != null) { lock (buffer) { buffer.AppendLine(e.Data); } }
+            };
+            p.OutputDataReceived += handler;
+            p.ErrorDataReceived += handler;
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(timeoutMs))
+            {
+                try { p.Kill(); } catch { }
+                exitCode = -2;
+            }
+            else
+            {
+                p.WaitForExit();
+                exitCode = p.ExitCode;
+            }
+            lock (buffer) { return buffer.ToString(); }
+        }
+        catch (Exception ex)
+        {
+            return "  无法执行 " + exe + ": " + ex.Message;
+        }
+    }
+
+    static string BuildArgs(string[] args)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (i > 0) sb.Append(' ');
+            string a = args[i];
+            if (a.Length == 0) { sb.Append("\"\""); continue; }
+            if (a.IndexOf(' ') >= 0 || a.IndexOf('\t') >= 0 || a.IndexOf('"') >= 0)
+            {
+                sb.Append('"').Append(a.Replace("\"", "\\\"")).Append('"');
+            }
+            else sb.Append(a);
+        }
+        return sb.ToString();
+    }
+
+    static string Truncate(string text, int max)
+    {
+        if (text == null) return "(无输出)";
+        text = text.Trim();
+        if (text.Length == 0) return "(无输出)";
+        return text.Length <= max ? text : text.Substring(0, max) + " ...";
+    }
+
+    static string Tail(string text, int lines)
+    {
+        if (text == null) return "";
+        string[] all = text.Trim().Split('\n');
+        int from = Math.Max(0, all.Length - lines);
+        StringBuilder sb = new StringBuilder();
+        for (int i = from; i < all.Length; i++)
+        {
+            if (i > from) sb.Append('\n');
+            sb.Append(all[i].TrimEnd('\r'));
+        }
+        return sb.ToString();
+    }
+
+    // ---------- 探测 ----------
+
+    static void SetEnv(string key, string value)
+    {
+        try { Environment.SetEnvironmentVariable(key, value); } catch { }
+    }
+
+    static bool IsPortOpen()
+    {
+        try
+        {
+            using (TcpClient c = new TcpClient())
+            {
+                c.BeginConnect("127.0.0.1", int.Parse(port), null, null).AsyncWaitHandle.WaitOne(1200);
+                return c.Connected;
+            }
+        }
+        catch { return false; }
+    }
+
+    static bool HealthOk()
+    {
+        try
+        {
+            using (Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            {
+                s.ReceiveTimeout = 2000;
+                s.Connect("127.0.0.1", int.Parse(port));
+                byte[] req = Encoding.ASCII.GetBytes("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                s.Send(req);
+                StringBuilder sb = new StringBuilder();
+                byte[] buf = new byte[1024];
+                DateTime deadline = DateTime.UtcNow.AddSeconds(3);
+                while (DateTime.UtcNow < deadline)
+                {
+                    int n;
+                    try { n = s.Receive(buf); } catch { break; }
+                    if (n <= 0) break;
+                    sb.Append(Encoding.ASCII.GetString(buf, 0, n));
+                    if (sb.ToString().IndexOf("\"ok\"", StringComparison.Ordinal) >= 0) break;
+                }
+                string resp = sb.ToString();
+                bool status = resp.IndexOf(" 200", StringComparison.Ordinal) >= 0 || resp.StartsWith("HTTP/1.1 200");
+                bool okBody = resp.IndexOf("\"ok\"", StringComparison.Ordinal) >= 0;
+                return status && okBody;
+            }
+        }
+        catch { return false; }
+    }
+
+    static int[] ListenerPids()
+    {
+        List<int> pids = new List<int>();
+        try
+        {
+            string netstat = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\netstat.exe");
+            ProcessStartInfo psi = new ProcessStartInfo(netstat, "-ano");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.StandardOutputEncoding = Encoding.ASCII;
+            using (Process p = Process.Start(psi))
+            {
+                string output = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(5000);
+                foreach (string line in output.Split('\n'))
+                {
+                    string t = line.Trim();
+                    if (t.Length == 0) continue;
+                    if (!t.Contains("LISTENING")) continue;
+                    if (!t.Contains("127.0.0.1:" + port) && !t.Contains("0.0.0.0:" + port)) continue;
+                    string[] parts = t.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length < 5) continue;
+                    int pid;
+                    if (int.TryParse(parts[parts.Length - 1], out pid) && pid > 0 && !pids.Contains(pid)) pids.Add(pid);
+                }
+            }
+        }
+        catch { }
+        return pids.ToArray();
+    }
+
+    static int[] ProcessesByName(string name)
+    {
+        List<int> pids = new List<int>();
+        try
+        {
+            foreach (Process p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(name)))
+                pids.Add(p.Id);
+        }
+        catch { }
+        return pids.ToArray();
+    }
+
+    static int[] PythonOfGateway()
+    {
+        List<int> pids = new List<int>();
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                "select ProcessId, CommandLine from Win32_Process where Name='python.exe' or Name='pythonw.exe'"))
+            {
+                foreach (ManagementObject mo in searcher.Get())
+                {
+                    object cmd = mo["CommandLine"];
+                    if (cmd != null && cmd.ToString().IndexOf("mcp-manager-gateway", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        int pid = Convert.ToInt32(mo["ProcessId"]);
+                        if (!pids.Contains(pid)) pids.Add(pid);
+                    }
+                }
+            }
+        }
+        catch { }
+        return pids.ToArray();
+    }
+
+    static void KillTree(int pid)
+    {
+        try
+        {
+            string taskkill = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\taskkill.exe");
+            ProcessStartInfo psi = new ProcessStartInfo(taskkill, "/PID " + pid + " /T /F");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            using (Process p = Process.Start(psi)) { p.WaitForExit(8000); }
+        }
+        catch { }
+    }
+
+    static int ReadDaemonPid()
+    {
+        try
+        {
+            if (!File.Exists(stateFile)) return 0;
+            string text = File.ReadAllText(stateFile, Encoding.UTF8);
+            int idx = text.IndexOf("\"daemon_pid\"");
+            if (idx < 0) return 0;
+            int colon = text.IndexOf(':', idx);
+            if (colon < 0) return 0;
+            int end = colon + 1;
+            while (end < text.Length && (text[end] == ' ' || text[end] == '"')) end++;
+            int start = end;
+            while (end < text.Length && char.IsDigit(text[end])) end++;
+            if (end == start) return 0;
+            return int.Parse(text.Substring(start, end - start));
+        }
+        catch { return 0; }
+    }
+
+    static bool ProcessExists(int pid)
+    {
+        try
+        {
+            using (ManagementObjectSearcher s = new ManagementObjectSearcher("select ProcessId from Win32_Process where ProcessId=" + pid))
+            {
+                foreach (ManagementObject mo in s.Get()) return true;
+            }
+            return false;
+        }
+        catch { return false; }
+    }
+
+    class TeeTextWriter : TextWriter
+    {
+        private readonly TextWriter primary;
+        private readonly TextWriter secondary;
+
+        public TeeTextWriter(TextWriter primary, TextWriter secondary)
+        {
+            this.primary = primary;
+            this.secondary = secondary;
+        }
+
+        public override Encoding Encoding { get { return primary.Encoding; } }
+
+        public override void Write(char value)
+        {
+            primary.Write(value);
+            try { secondary.Write(value); } catch { }
+        }
+
+        public override void Write(string value)
+        {
+            primary.Write(value);
+            try { secondary.Write(value); } catch { }
+        }
+
+        public override void Flush()
+        {
+            try { primary.Flush(); } catch { }
+            try { secondary.Flush(); } catch { }
+        }
+    }
+}
