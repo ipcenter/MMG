@@ -1,4 +1,4 @@
-# MMG 控制台 v1.0.2 绿色版
+# MMG 控制台 v1.0.3 绿色版
 
 单文件、免安装、删除即卸载。双击 `MMG控制台.exe` 就能用。
 
@@ -42,6 +42,25 @@ python -m venv %USERPROFILE%\.mcp-manager\venv
 ```
 
 装出来的 `mmg.exe` 在 `%USERPROFILE%\.mcp-manager\venv\Scripts\`，控制台会自动找到并显示版本，不需要改 PATH。这条路只用系统 Python 的 pip，网络走的是系统信任链，实测能装成功。
+
+## 联网与代理（v1.0.3）
+
+检查更新、下载依赖都走统一的出口链，**直连优先，不通自动换代理**：
+
+1. 直连；
+2. 环境变量 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`；
+3. 系统（IE）代理设置里的地址，`ProxyEnable=0` 也会试一次；
+4. 本机常见代理端口，只试真的在监听的：7890 / 7891 / 7897 / 7898 / 10809 / 10808 / 1080 / 8889 / 8080 / 2080 / 20171 / 33210。
+
+**还有一层兜底**：部分机器的安全策略会拒绝本程序自己发 socket（`10013`，换代理也没用）。检测到这种拒绝后，控制台自动改用系统自带的 `curl.exe` 代发请求，再不行用 `powershell` 的 `Invoke-WebRequest`。所以即使 exe 被拦，检查更新和下载依然可用，界面会黄字说明「已改用系统 curl 代发」。
+
+想看每个出口通不通，命令行跑：
+
+```
+MMG控制台.exe /netcheck
+```
+
+会列出候选出口，并分别显示「本程序」与「curl」的实测结果。注意代理出口本身也可能被 GitHub 拒（403），这种情况直连反而是通的——所以顺序是直连优先。
 
 ## v1.0.2 修掉的三个坑
 
@@ -91,4 +110,4 @@ python -m venv %USERPROFILE%\.mcp-manager\venv
 
 ## 版本
 
-控制台 `v1.0.2`，配套服务端 `1.6.9`。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。
+控制台 `v1.0.3`，配套服务端 `1.6.9`。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。

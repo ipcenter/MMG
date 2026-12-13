@@ -26,7 +26,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.2";
+    const string ConsoleVersion = "1.0.3";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";
@@ -40,6 +40,7 @@ public static class MmgConsole
         Init();
         string mode = args.Length > 0 ? args[0].TrimStart('-', '/').ToLowerInvariant() : "";
         if (mode == "version") { Console.WriteLine(ConsoleVersion); return 0; }
+        if (mode == "netcheck") { NetCheck(); return 0; }
         if (mode == "status") { ShowHeader(); PrintStatus(); Console.WriteLine(); Console.WriteLine("按回车退出..."); Console.ReadLine(); return 0; }
         if (mode == "start") { return StartService() ? 0 : 1; }
         if (mode == "stop") { return StopService() ? 0 : 1; }
@@ -612,18 +613,49 @@ public static class MmgConsole
         }
         catch { }
 
-        try
+        BuildProxyCandidates();
+        foreach (string[] cand in proxyCandidates)
         {
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | (SecurityProtocolType)192;
-            using (WebClient wc = new WebClient())
+            try
             {
-                wc.Proxy = null;
-                wc.Headers.Add("User-Agent", "MmgConsole");
-                wc.DownloadFile(url, dest);
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | (SecurityProtocolType)192;
+                using (WebClient wc = new WebClient())
+                {
+                    wc.Proxy = cand[1].Length == 0 ? null : new WebProxy(cand[1]);
+                    wc.Headers.Add("User-Agent", "MmgConsole");
+                    wc.DownloadFile(url, dest);
+                }
+                if (File.Exists(dest) && new FileInfo(dest).Length > 1024) { netRoute = cand[0]; return true; }
             }
-            if (File.Exists(dest) && new FileInfo(dest).Length > 1024) return true;
+            catch (Exception ex)
+            {
+                err = cand[0] + ": " + RootMessage(ex);
+                if (IsSocketDenied(ex)) break;   // 本进程被拦，换代理无用，直接换工具
+            }
         }
-        catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+
+        // curl 代发：逐个出口试
+        foreach (string[] cand in proxyCandidates)
+        {
+            List<string> args = new List<string>();
+            args.Add("-L"); args.Add("--fail"); args.Add("--silent"); args.Add("--show-error");
+            args.Add("--retry"); args.Add("2");
+            if (cand[1].Length == 0) { args.Add("--noproxy"); args.Add("*"); }
+            else { args.Add("--proxy"); args.Add(cand[1]); }
+            args.Add("-o"); args.Add(dest); args.Add(url);
+            try
+            {
+                int code = -1;
+                string outp = Run("curl.exe", args.ToArray(), null, out code, 600000);
+                if (code == 0 && File.Exists(dest) && new FileInfo(dest).Length > 1024)
+                {
+                    netRoute = "curl 代发（" + cand[0] + "）";
+                    return true;
+                }
+                err = (err == null ? "" : err + " / ") + "curl " + cand[0] + ": " + Truncate(Tail(outp, 2), 180);
+            }
+            catch (Exception ex) { err = (err == null ? "" : err + " / ") + "curl " + cand[0] + ": " + ex.Message; }
+        }
 
         try
         {
@@ -632,21 +664,11 @@ public static class MmgConsole
             {
                 "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                 "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '" + url + "' -OutFile '" + dest + "' -UseBasicParsing"
-            }, null, out code, 180000);
-            if (code == 0 && File.Exists(dest) && new FileInfo(dest).Length > 1024) return true;
+            }, null, out code, 300000);
+            if (code == 0 && File.Exists(dest) && new FileInfo(dest).Length > 1024) { netRoute = "powershell 代发"; return true; }
             err = (err == null ? "" : err + " / ") + "PowerShell 下载: " + Truncate(Tail(outp, 3), 200);
         }
         catch (Exception ex) { err = (err == null ? "" : err + " / ") + "PowerShell 下载: " + ex.Message; }
-
-        try
-        {
-            int code = -1;
-            string outp = Run("curl.exe", new string[] { "-L", "--fail", "--silent", "--show-error", "-o", dest, url },
-                              null, out code, 180000);
-            if (code == 0 && File.Exists(dest) && new FileInfo(dest).Length > 1024) return true;
-            err = (err == null ? "" : err + " / ") + "curl 下载: " + Truncate(Tail(outp, 3), 200);
-        }
-        catch (Exception ex) { err = (err == null ? "" : err + " / ") + "curl 下载: " + ex.Message; }
 
         return false;
     }
@@ -876,9 +898,14 @@ public static class MmgConsole
         {
             string fromPyPI = LatestFromPyPI();
             if (fromPyPI != null) return fromPyPI;
+            string fromApiPortable = LatestFromApi();
+            if (fromApiPortable != null) return fromApiPortable;
+            return null;   // 没有仓库就别去跑 git ls-remote，白等一轮超时
         }
         string fromGit = LatestFromGit();
         if (fromGit != null) return fromGit;
+        string fromPyPI2 = LatestFromPyPI();
+        if (fromPyPI2 != null) return fromPyPI2;
         string fromApi = LatestFromApi();
         if (fromApi != null) return fromApi;
         return null;
@@ -886,20 +913,32 @@ public static class MmgConsole
 
     static string LatestFromGit()
     {
-        int code = -1;
-        string output = Run(gitExe, new string[] { "ls-remote", "--tags", "origin" }, projectDir, out code, 90000);
-        if (output == null || code != 0) return null;
-        string best = null;
-        foreach (string line in output.Split('\n'))
+        // git 自己也走一遍代理链：直连不通就用选中的代理
+        BuildProxyCandidates();
+        foreach (string[] cand in proxyCandidates)
         {
-            if (line.IndexOf("refs/tags/", StringComparison.Ordinal) < 0) continue;
-            if (line.IndexOf("^{}", StringComparison.Ordinal) >= 0) continue;
-            Match m = Regex.Match(line, "refs/tags/v(\\d+\\.\\d+\\.\\d+)");
-            if (!m.Success) continue;
-            string v = m.Groups[1].Value;
-            if (best == null || CompareVersion(v, best) > 0) best = v;
+            List<string> args = new List<string>();
+            args.Add("-c"); args.Add("http.lowSpeedLimit=1000");
+            args.Add("-c"); args.Add("http.lowSpeedTime=15");
+            if (cand[1].Length == 0) { args.Add("-c"); args.Add("http.proxy="); }
+            else { args.Add("-c"); args.Add("http.proxy=" + cand[1]); }
+            args.Add("ls-remote"); args.Add("--tags"); args.Add("origin");
+            int code = -1;
+            string output = Run(gitExe, args.ToArray(), projectDir, out code, 60000);
+            if (output == null || code != 0) continue;
+            string best = null;
+            foreach (string line in output.Split('\n'))
+            {
+                if (line.IndexOf("refs/tags/", StringComparison.Ordinal) < 0) continue;
+                if (line.IndexOf("^{}", StringComparison.Ordinal) >= 0) continue;
+                Match m = Regex.Match(line, "refs/tags/v(\\d+\\.\\d+\\.\\d+)");
+                if (!m.Success) continue;
+                string v = m.Groups[1].Value;
+                if (best == null || CompareVersion(v, best) > 0) best = v;
+            }
+            if (best != null) { netRoute = "git（" + cand[0] + "）"; return best; }
         }
-        return best;
+        return null;
     }
 
     static string LatestFromPyPI()
@@ -913,25 +952,59 @@ public static class MmgConsole
         return null;
     }
 
+    // 诊断：列出所有候选出口，逐个实测能否取到 GitHub API
+    static void NetCheck()
+    {
+        BuildProxyCandidates();
+        ShowHeader();
+        Console.WriteLine();
+        Console.WriteLine("  网络出口诊断（目标 api.github.com）");
+        Console.WriteLine("  候选出口 " + proxyCandidates.Count + " 个：");
+        foreach (string[] c in proxyCandidates)
+            Console.WriteLine("    - " + c[0] + (c[1].Length > 0 ? "  " + c[1] : ""));
+        Console.WriteLine();
+        string url = "https://api.github.com/repos/eraycc/mcp-manager-gateway/releases/latest";
+        foreach (string[] c in proxyCandidates)
+        {
+            string self;
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = "MmgConsole"; req.Timeout = 8000; req.ReadWriteTimeout = 8000;
+                req.Proxy = c[1].Length == 0 ? null : new WebProxy(c[1]);
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                { sr.ReadToEnd(); self = "通"; }
+            }
+            catch (Exception ex)
+            {
+                self = IsSocketDenied(ex) ? "被拒(10013)" : "失败";
+            }
+
+            List<string> args = new List<string>();
+            args.Add("-s"); args.Add("-o"); args.Add("NUL"); args.Add("-w"); args.Add("%{http_code}");
+            args.Add("--max-time"); args.Add("12");
+            if (c[1].Length == 0) { args.Add("--noproxy"); args.Add("*"); }
+            else { args.Add("--proxy"); args.Add(c[1]); }
+            args.Add(url);
+            int rc = -1;
+            string outp = Run("curl.exe", args.ToArray(), null, out rc, 40000);
+            string curlState = rc == 0 && outp != null && outp.Trim() == "200" ? "通(200)" : "失败(" + (outp == null ? "?" : outp.Trim()) + ")";
+            Console.WriteLine("    " + c[0].PadRight(22) + " 本程序: " + self.PadRight(12) + " curl: " + curlState);
+        }
+        Console.WriteLine();
+        Console.WriteLine("  说明：本程序被拒(10013) 属机器策略，控制台会自动改用 curl 代发，不影响使用。");
+        Console.WriteLine();
+    }
+
     static string LatestFromApi()
     {
-        try
-        {
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://api.github.com/repos/eraycc/mcp-manager-gateway/releases/latest");
-            req.UserAgent = "MmgConsole";
-            req.Timeout = 15000;
-            req.ReadWriteTimeout = 15000;
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-            {
-                string body = sr.ReadToEnd();
-                Match m = Regex.Match(body, "\"tag_name\"\\s*:\\s*\"v?(\\d+\\.\\d+\\.\\d+)");
-                if (m.Success) return m.Groups[1].Value;
-            }
-        }
-        catch { }
-        return null;
+        // 统一走 HttpGetText：直连 → 代理链 → curl/powershell 代发
+        string body = HttpGetText("https://api.github.com/repos/eraycc/mcp-manager-gateway/releases/latest");
+        if (body == null) return null;
+        Match m = Regex.Match(body, "\"tag_name\"\\s*:\\s*\"v?(\\d+\\.\\d+\\.\\d+)");
+        return m.Success ? m.Groups[1].Value : null;
     }
 
     static int CompareVersion(string a, string b)
@@ -955,10 +1028,14 @@ public static class MmgConsole
         string latest = CheckLatestTag();
         if (latest == null)
         {
-            Console.WriteLine("  检查失败：无法访问 GitHub（git 与 API 均失败）。");
-            Console.WriteLine("  可先确认网络/代理，再重试 [3]。");
+            Console.WriteLine("  检查失败：PyPI 与 GitHub 都没取到版本号。");
+            if (lastNetError != null) Console.WriteLine("  最后一次错误：" + Truncate(lastNetError, 220));
+            Console.WriteLine("  已试过的出口：直连 / 系统与本机代理 / curl 代发 / powershell 代发。");
+            Console.WriteLine("  若代理刚开，确认它监听在常见端口（7890/7897/10809 等）或写进系统代理设置，再重试 [3]。");
             return false;
         }
+        if (netRouteNote != null) { ColorLine("  说明: " + netRouteNote, WarnColor); netRouteNote = null; }
+        if (netRoute != null && netRoute != "直连") Console.WriteLine("  取版本走的出口: " + netRoute);
         Console.WriteLine("  最新版本: " + latest);
         if (currentVersion == "(未知)")
         {
@@ -1043,10 +1120,123 @@ public static class MmgConsole
         return null;
     }
 
+    // ---------- 网络出口选择 ----------
+    // 直连优先；不通再依次试 IE 里配的代理、环境变量代理、系统代理、本机常见代理端口。
+    // 另外有些机器（安全软件/策略）会拒掉本程序自己的 socket（WSAEACCES 10013），
+    // 这时换代理也没用，必须借系统自带的 curl.exe / powershell.exe 代发请求。
+
+    static List<string[]> proxyCandidates;   // 每项：{描述, curl用的proxy参数或空}
+    static string netRoute;                  // 上次成功的出口描述，用于提示
+    static string lastNetError;
+
+    static void BuildProxyCandidates()
+    {
+        if (proxyCandidates != null) return;
+        List<string[]> list = new List<string[]>();
+        list.Add(new string[] { "直连", "" });
+
+        // 环境变量（HTTPS_PROXY / HTTP_PROXY / ALL_PROXY）
+        foreach (string key in new string[] { "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" })
+        {
+            string v = Environment.GetEnvironmentVariable(key);
+            if (v == null) continue;
+            v = v.Trim();
+            if (v.Length == 0) continue;
+            if (v.IndexOf("://", StringComparison.Ordinal) < 0) v = "http://" + v;
+            AddProxy(list, "环境变量 " + key, v);
+        }
+
+        // IE / 系统设置里的代理（即使 ProxyEnable=0 也试，用户可能刚开代理还没写标志位）
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"))
+            {
+                if (k != null)
+                {
+                    object ps = k.GetValue("ProxyServer");
+                    if (ps != null)
+                    {
+                        string s = ps.ToString().Trim();
+                        // 形如 "1.2.3.4:7890" 或 "http=..;https=.."
+                        if (s.IndexOf('=') >= 0)
+                        {
+                            foreach (string part in s.Split(';'))
+                            {
+                                int eq = part.IndexOf('=');
+                                if (eq <= 0) continue;
+                                string scheme = part.Substring(0, eq).Trim();
+                                string addr = part.Substring(eq + 1).Trim();
+                                if (addr.Length == 0) continue;
+                                if (!scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
+                                    !scheme.Equals("http", StringComparison.OrdinalIgnoreCase)) continue;
+                                AddProxy(list, "系统代理(" + scheme + ")", addr.IndexOf("://", StringComparison.Ordinal) < 0 ? "http://" + addr : addr);
+                            }
+                        }
+                        else if (s.Length > 0)
+                        {
+                            AddProxy(list, "系统代理", s.IndexOf("://", StringComparison.Ordinal) < 0 ? "http://" + s : s);
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        // 本机常见代理端口：只把真的在监听的加进来，避免白等超时
+        int[] ports = new int[] { 7890, 7891, 7897, 7898, 10809, 10808, 1080, 8889, 8080, 2080, 20171, 33210 };
+        foreach (int p in ports)
+        {
+            if (LocalPortListening(p)) AddProxy(list, "本机代理端口 " + p, "http://127.0.0.1:" + p);
+        }
+
+        proxyCandidates = list;
+    }
+
+    static void AddProxy(List<string[]> list, string label, string url)
+    {
+        foreach (string[] it in list) if (it[1] == url) return;   // 去重
+        list.Add(new string[] { label, url });
+    }
+
+    static bool LocalPortListening(int port)
+    {
+        try
+        {
+            using (System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient())
+            {
+                IAsyncResult ar = c.BeginConnect(IPAddress.Loopback, port, null, null);
+                bool ok = ar.AsyncWaitHandle.WaitOne(180);
+                if (!ok) return false;
+                c.EndConnect(ar);
+                return true;
+            }
+        }
+        catch { return false; }
+    }
+
+    // 判断是不是"本进程被拒绝发 socket"，这类错误换代理无用，得换进程
+    static bool IsSocketDenied(Exception ex)
+    {
+        for (Exception e = ex; e != null; e = e.InnerException)
+        {
+            string m = e.Message ?? "";
+            if (m.IndexOf("10013", StringComparison.Ordinal) >= 0) return true;
+            if (m.IndexOf("访问权限不允许", StringComparison.Ordinal) >= 0) return true;
+            if (m.IndexOf("access permissions", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            System.Net.Sockets.SocketException se = e as System.Net.Sockets.SocketException;
+            if (se != null && se.ErrorCode == 10013) return true;
+        }
+        return false;
+    }
+
     static string HttpGetText(string url)
     {
-        // 先直连，失败再走系统代理：本机 IE 里可能残留失效的本地代理
-        for (int i = 0; i < 2; i++)
+        BuildProxyCandidates();
+        lastNetError = null;
+        bool denied = false;
+
+        // 第一轮：本进程自己发（直连 → 各代理）
+        foreach (string[] cand in proxyCandidates)
         {
             try
             {
@@ -1054,18 +1244,86 @@ public static class MmgConsole
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.UserAgent = "MmgConsole";
                 req.Accept = "application/vnd.github+json";
-                req.Timeout = 15000;
+                req.Timeout = cand[1].Length == 0 ? 12000 : 8000;
                 req.ReadWriteTimeout = 15000;
-                req.Proxy = i == 0 ? null : WebRequest.GetSystemWebProxy();
+                req.Proxy = cand[1].Length == 0 ? null : new WebProxy(cand[1]);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                 {
-                    return sr.ReadToEnd();
+                    string body = sr.ReadToEnd();
+                    netRoute = cand[0];
+                    return body;
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                lastNetError = cand[0] + ": " + RootMessage(ex);
+                if (IsSocketDenied(ex)) { denied = true; break; }   // 换代理也没用，直接换进程
+            }
+        }
+
+        // 第二轮：借 curl.exe 代发（系统自带，通常不受本进程限制）
+        string viaCurl = HttpGetViaCurl(url, denied);
+        if (viaCurl != null) return viaCurl;
+
+        // 第三轮：powershell 的 Invoke-WebRequest
+        try
+        {
+            int code = -1;
+            string outp = Run("powershell.exe", new string[]
+            {
+                "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; " +
+                "(Invoke-WebRequest -Uri '" + url + "' -UseBasicParsing -Headers @{'User-Agent'='MmgConsole'}).Content"
+            }, null, out code, 90000);
+            if (code == 0 && outp != null && outp.Trim().Length > 0)
+            {
+                netRoute = "powershell 代发";
+                return outp;
+            }
+            lastNetError = (lastNetError == null ? "" : lastNetError + " / ") + "powershell: " + Truncate(Tail(outp, 2), 160);
+        }
+        catch (Exception ex) { lastNetError = (lastNetError == null ? "" : lastNetError + " / ") + "powershell: " + ex.Message; }
+
+        return null;
+    }
+
+    static string HttpGetViaCurl(string url, bool denied)
+    {
+        foreach (string[] cand in proxyCandidates)
+        {
+            List<string> args = new List<string>();
+            args.Add("-L"); args.Add("--fail"); args.Add("--silent"); args.Add("--show-error");
+            args.Add("--max-time"); args.Add(cand[1].Length == 0 ? "20" : "12");
+            args.Add("-H"); args.Add("User-Agent: MmgConsole");
+            args.Add("-H"); args.Add("Accept: application/vnd.github+json");
+            if (cand[1].Length == 0) { args.Add("--noproxy"); args.Add("*"); }
+            else { args.Add("--proxy"); args.Add(cand[1]); }
+            args.Add(url);
+            try
+            {
+                int code = -1;
+                string outp = Run("curl.exe", args.ToArray(), null, out code, 60000);
+                if (code == 0 && outp != null && outp.Trim().Length > 0)
+                {
+                    netRoute = "curl 代发（" + cand[0] + "）";
+                    if (denied) netRouteNote = "本程序联网被系统策略拒绝，已改用系统 curl 代发";
+                    return outp;
+                }
+                lastNetError = "curl " + cand[0] + ": " + Truncate(Tail(outp, 2), 160);
+            }
+            catch (Exception ex) { lastNetError = "curl " + cand[0] + ": " + ex.Message; }
         }
         return null;
+    }
+
+    static string netRouteNote;
+
+    static string RootMessage(Exception ex)
+    {
+        Exception e = ex;
+        while (e.InnerException != null) e = e.InnerException;
+        return e.Message;
     }
 
     static string JsonStringField(string json, string field)
