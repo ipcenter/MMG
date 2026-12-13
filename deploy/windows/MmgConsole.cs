@@ -23,7 +23,9 @@ public static class MmgConsole
     static string gitExe;
     static string uvExe;
     static string currentVersion = "";
-    const string ConsoleVersion = "1.0.0";
+    static List<string> envProblems = new List<string>();
+    static DateTime envCheckedAt = DateTime.MinValue;
+    const string ConsoleVersion = "1.0.1";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";
@@ -69,6 +71,8 @@ public static class MmgConsole
         stopFlagPath = Path.Combine(projectDir, "deploy\\windows\\.mmg-user-stop");
         string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         mmgPath = Path.Combine(profile, ".local\\bin\\mmg.exe");
+        string altMmg = SearchPath("mmg.exe");
+        if (!File.Exists(mmgPath) && altMmg != null) mmgPath = altMmg;
         homeDir = Path.Combine(profile, ".mcp-manager");
         gitExe = FindGit();
         uvExe = FindUv();
@@ -189,6 +193,7 @@ public static class MmgConsole
             ColorLine("  [3] 检查新版本（含更新说明，可直接升级）", MenuColor);
             ColorLine("  [4] 升级到最新版本", MenuColor);
             ColorLine("  [5] 自启设置（开 / 关）", MenuColor);
+            ColorLine("  [6] 环境检测与准备（uv / Python 3.13 / mmg）", MenuColor);
             ColorLine("  [R] 刷新状态", MenuColor);
             ColorLine("  [0] 退出", MenuColor);
             Console.WriteLine();
@@ -202,8 +207,9 @@ public static class MmgConsole
             else if (input == "3") { Console.WriteLine(); CheckUpdates(); }
             else if (input == "4") Upgrade();
             else if (input == "5") { Console.WriteLine(); AutostartMenu(); }
+            else if (input == "6") { Console.WriteLine(); EnvMenu(); }
             else if (input.Equals("r", StringComparison.OrdinalIgnoreCase) || input.Length == 0) continue;
-            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、R 或 0。"); Thread.Sleep(800); }
+            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、6、R 或 0。"); Thread.Sleep(800); }
         }
     }
 
@@ -238,6 +244,10 @@ public static class MmgConsole
         int daemon = ReadDaemonPid();
         if (daemon > 0) Console.WriteLine("   守护: PID " + daemon + (ProcessExists(daemon) ? "（存活）" : "（已失效，残留记录）"));
         Console.WriteLine("   自启: " + (AutostartEnabled() ? "已开启（登录时自动启动）" : "未开启"));
+        if (EnvProblems(false).Count == 0)
+            ColorLine("   环境: 就绪（uv + Python 3.13 + mmg）", OkColor);
+        else
+            ColorLine("   环境: 未就绪 —— 缺 " + EnvProblemText() + "  （按 [6] 检测并一键安装）", StoppedColor);
     }
 
     // ---------- 配色 ----------
@@ -388,11 +398,360 @@ public static class MmgConsole
         return true;
     }
 
+    // ---------- 运行环境检测与准备 ----------
+
+    // 有 .git 说明是从源码仓库跑的（升级走 git tag）；否则是绿色版（升级走 PyPI）
+    static bool HasRepo()
+    {
+        return Directory.Exists(Path.Combine(projectDir, ".git"));
+    }
+
+    static bool IsRealFile(string p)
+    {
+        return !string.IsNullOrEmpty(p) && File.Exists(p);
+    }
+
+    static bool UvOk() { return IsRealFile(uvExe); }
+
+    // uv 管理的 3.13 解释器路径；没装返回 null
+    static string Python313Path()
+    {
+        if (!UvOk()) return null;
+        int code = -1;
+        string outp = Run(uvExe, new string[] { "python", "find", "3.13" }, null, out code, 30000);
+        if (code != 0 || outp == null) return null;
+        foreach (string line in outp.Split('\n'))
+        {
+            string s = line.Trim();
+            // 排除沙箱/其他 AI 工具自带的解释器，防止误判成"系统已有 3.13"
+            if (s.Length > 0 && File.Exists(s)
+                && s.IndexOf("3.13", StringComparison.Ordinal) >= 0
+                && s.IndexOf("sandbox_runtime", StringComparison.OrdinalIgnoreCase) < 0) return s;
+        }
+        return null;
+    }
+
+    static bool MmgOk()
+    {
+        if (IsRealFile(mmgPath)) return true;
+        string alt = SearchPath("mmg.exe");
+        if (alt != null) { mmgPath = alt; return true; }
+        return false;
+    }
+
+    // 缓存 30 秒，避免每次刷新菜单都去问 uv（启动一次子进程约 100ms）
+    static List<string> EnvProblems(bool refresh)
+    {
+        if (!refresh && (DateTime.Now - envCheckedAt).TotalSeconds < 30) return new List<string>(envProblems);
+        envCheckedAt = DateTime.Now;
+        envProblems = new List<string>();
+        if (!UvOk()) envProblems.Add("uv");
+        else if (Python313Path() == null) envProblems.Add("Python 3.13");
+        if (!MmgOk()) envProblems.Add("mmg 工具");
+        return new List<string>(envProblems);
+    }
+
+    static string EnvProblemText()
+    {
+        return string.Join("、", EnvProblems(false).ToArray());
+    }
+
+    static void PrintEnvDetail()
+    {
+        EnvProblems(true);
+        Console.WriteLine("  运行环境检测：");
+        if (UvOk())
+            ColorLine("   [√] uv            " + uvExe, OkColor);
+        else
+        {
+            ColorLine("   [×] uv            未安装（Python 包管理/虚拟环境都要靠它）", StoppedColor);
+            ColorLine("       官方安装脚本: https://astral.sh/uv/install.ps1", WarnColor);
+        }
+        if (!UvOk())
+            ColorLine("   [?] Python 3.13   未检测（要先装 uv 才能装它）", StoppedColor);
+        else
+        {
+            string py = Python313Path();
+            if (py != null) ColorLine("   [√] Python 3.13   " + py, OkColor);
+            else ColorLine("   [×] Python 3.13   未安装（uv python install 3.13 会自动下载，不碰系统 Python）", StoppedColor);
+        }
+        if (MmgOk())
+            ColorLine("   [√] mmg 工具      " + mmgPath + "    版本 " + currentVersion, OkColor);
+        else
+            ColorLine("   [×] mmg 工具      未安装（uv tool install mcp-manager-gateway --python 3.13）", StoppedColor);
+        Console.WriteLine("   安装模式: " + (HasRepo() ? "源码仓库（升级走 git 标签）" : "绿色版（升级走 PyPI）"));
+        Console.WriteLine("   程序目录: " + projectDir);
+    }
+
+    static void PrintEnvManualSteps()
+    {
+        Console.WriteLine();
+        Console.WriteLine("  手动准备三步（PowerShell 中执行，三步都完成即可）：");
+        Console.WriteLine("    1) 安装 uv");
+        Console.WriteLine("       powershell -ExecutionPolicy Bypass -c \"irm https://astral.sh/uv/install.ps1 | iex\"");
+        Console.WriteLine("    2) 安装 Python 3.13（由 uv 管理，不污染系统 Python）");
+        Console.WriteLine("       uv python install 3.13");
+        Console.WriteLine("    3) 安装网关本体");
+        Console.WriteLine("       uv tool install mcp-manager-gateway --python 3.13");
+        Console.WriteLine("       国内网络慢就加镜像: --index-url https://pypi.tuna.tsinghua.edu.cn/simple");
+        Console.WriteLine("    完成后重新打开控制台（或注销重登）让 PATH 生效。");
+    }
+
+    static void EnvMenu()
+    {
+        PrintEnvDetail();
+        if (EnvProblems(true).Count == 0)
+        {
+            ColorLine("  环境就绪，可以直接按 [1] 启动服务。", OkColor);
+            return;
+        }
+        PrintEnvManualSteps();
+        Console.WriteLine();
+        Console.Write("  是否由控制台自动完成上述三步？需联网下载 uv / Python 3.13 / 依赖包，约 200~400MB。(y/N): ");
+        string ans = (Console.ReadLine() ?? "").Trim().ToLowerInvariant();
+        if (ans != "y" && ans != "yes") { Console.WriteLine("  已取消，未做任何改动。"); return; }
+        AutoProvision();
+        EnvProblems(true);   // 刷新缓存，回到菜单时状态行才是最新的
+    }
+
+    static string LocateUv()
+    {
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string[] candidates = new string[]
+        {
+            Path.Combine(profile, ".local\\bin\\uv.exe"),
+            Path.Combine(profile, ".cargo\\bin\\uv.exe"),
+            @"E:\AI\AiPyPro\resources\app.asar.unpacked\resources\bin\uv.exe"
+        };
+        foreach (string p in candidates) if (File.Exists(p)) return p;
+        string fromPath = SearchPath("uv.exe");
+        return fromPath != null ? fromPath : "uv";
+    }
+
+    // 三级降级下载：.NET 直连 → PowerShell Invoke-WebRequest → curl.exe
+    // （某些环境会拦截进程级 socket，换工具往往就通了）
+    static bool DownloadFile(string url, string dest, out string err)
+    {
+        err = null;
+        try
+        {
+            if (File.Exists(dest)) File.Delete(dest);
+        }
+        catch { }
+
+        try
+        {
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | (SecurityProtocolType)192;
+            using (WebClient wc = new WebClient())
+            {
+                wc.Proxy = null;
+                wc.Headers.Add("User-Agent", "MmgConsole");
+                wc.DownloadFile(url, dest);
+            }
+            if (File.Exists(dest) && new FileInfo(dest).Length > 1024) return true;
+        }
+        catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+
+        try
+        {
+            int code = -1;
+            string outp = Run("powershell.exe", new string[]
+            {
+                "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '" + url + "' -OutFile '" + dest + "' -UseBasicParsing"
+            }, null, out code, 180000);
+            if (code == 0 && File.Exists(dest) && new FileInfo(dest).Length > 1024) return true;
+            err = (err == null ? "" : err + " / ") + "PowerShell 下载: " + Truncate(Tail(outp, 3), 200);
+        }
+        catch (Exception ex) { err = (err == null ? "" : err + " / ") + "PowerShell 下载: " + ex.Message; }
+
+        try
+        {
+            int code = -1;
+            string outp = Run("curl.exe", new string[] { "-L", "--fail", "--silent", "--show-error", "-o", dest, url },
+                              null, out code, 180000);
+            if (code == 0 && File.Exists(dest) && new FileInfo(dest).Length > 1024) return true;
+            err = (err == null ? "" : err + " / ") + "curl 下载: " + Truncate(Tail(outp, 3), 200);
+        }
+        catch (Exception ex) { err = (err == null ? "" : err + " / ") + "curl 下载: " + ex.Message; }
+
+        return false;
+    }
+
+    static bool ExtractUvZip(string zip, string targetDir, out string err)
+    {
+        err = null;
+        try { if (!Directory.Exists(targetDir)) Directory.CreateDirectory(targetDir); } catch { }
+        int code = -1;
+        string outp = Run("tar.exe", new string[] { "-xf", zip, "-C", targetDir }, null, out code, 600000);
+        if (code == 0 && File.Exists(Path.Combine(targetDir, "uv.exe"))) return true;
+        err = "tar: " + Truncate(Tail(outp, 4), 300);
+        code = -1;
+        string outp2 = Run("powershell.exe", new string[]
+        {
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "Expand-Archive -LiteralPath '" + zip + "' -DestinationPath '" + targetDir + "' -Force"
+        }, null, out code, 600000);
+        if (code == 0 && File.Exists(Path.Combine(targetDir, "uv.exe"))) return true;
+        err = (err == null ? "" : err + " / ") + "Expand-Archive: " + Truncate(Tail(outp2, 4), 300);
+        return false;
+    }
+
+    // uv 会读系统代理（IE 里那条），本地代理没开时会报 tunnel error / 目标计算机积极拒绝；
+    // 失败一次就清空代理变量再试
+    static int RunUv(string[] args, int timeoutMs, out string output)
+    {
+        int code = -1;
+        output = Run(uvExe, args, null, out code, timeoutMs);
+        if (code == 0) return 0;
+        string[] keys = new string[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy" };
+        Dictionary<string, string> saved = new Dictionary<string, string>();
+        foreach (string k in keys) saved[k] = Environment.GetEnvironmentVariable(k);
+        try
+        {
+            foreach (string k in keys)
+                Environment.SetEnvironmentVariable(k, k.ToUpperInvariant().StartsWith("NO_") ? "*" : "");
+            Console.WriteLine("  首次尝试失败，清空代理环境变量后重试一次 ...");
+            int code2 = -1;
+            string out2 = Run(uvExe, args, null, out code2, timeoutMs);
+            output = output + "\n" + out2;
+            return code2;
+        }
+        finally
+        {
+            foreach (string k in keys) Environment.SetEnvironmentVariable(k, saved[k]);
+        }
+    }
+
+    static bool AutoProvision()
+    {
+        Console.WriteLine();
+        Console.WriteLine("  [1/3] 准备 uv ...");
+        if (!UvOk())
+        {
+            string lastErr = null;
+            string target = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local\\bin");
+            string zip = Path.Combine(Path.GetTempPath(), "uv-win-" + DateTime.Now.ToString("HHmmss") + ".zip");
+            Console.WriteLine("  正在下载 uv 压缩包（约 16MB）...");
+            // 直接下发布包解压，不走官方 install.ps1：那个脚本依赖 PowerShell 的 Security 模块，
+            // 精简系统/受限策略下会加载失败
+            if (!DownloadFile("https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip", zip, out lastErr))
+            {
+                Console.WriteLine("  下载失败：" + lastErr);
+                Console.WriteLine("  可手动下载上面这个 zip，解压出的 uv.exe 放到: " + target);
+                PrintEnvManualSteps();
+                return false;
+            }
+            Console.WriteLine("  解压到 " + target + " ...");
+            if (!ExtractUvZip(zip, target, out lastErr))
+            {
+                Console.WriteLine("  解压失败：" + lastErr);
+                PrintEnvManualSteps();
+                return false;
+            }
+            try { File.Delete(zip); } catch { }
+            uvExe = LocateUv();
+            if (!UvOk())
+            {
+                Console.WriteLine("  压缩包已解压，但仍找不到 uv.exe，请关掉本窗口重开后再试 [6]。");
+                return false;
+            }
+            ColorLine("  uv 已就绪: " + uvExe, OkColor);
+        }
+        else
+        {
+            Console.WriteLine("  已安装，跳过: " + uvExe);
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("  [2/3] 准备 Python 3.13 ...");
+        string py = Python313Path();
+        if (py == null)
+        {
+            string outp2;
+            int rc2 = RunUv(new string[] { "python", "install", "3.13" }, 900000, out outp2);
+            if (rc2 != 0)
+            {
+                Console.WriteLine("  Python 3.13 安装失败（退出码 " + rc2 + "）：" + Truncate(Tail(outp2, 8), 600));
+                PrintEnvManualSteps();
+                return false;
+            }
+            py = Python313Path();
+            if (py == null) { Console.WriteLine("  安装命令成功，但 uv python find 3.13 仍找不到解释器，请重开控制台再试。"); return false; }
+            ColorLine("  Python 3.13 已就绪: " + py, OkColor);
+        }
+        else
+        {
+            Console.WriteLine("  已安装，跳过: " + py);
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("  [3/3] 安装网关本体 ...");
+        // 优先装最新版；装不上再退回“当前已知版本”，避免把用户卡死
+        if (!InstallGatewayWithRetry(null) && !InstallGatewayWithRetry(currentVersion == "(未知)" ? null : currentVersion))
+        {
+            Console.WriteLine("  网关安装失败。请检查网络后重试 [6]，或按下述命令手动执行。");
+            PrintEnvManualSteps();
+            return false;
+        }
+
+        EnvProblems(true);
+        currentVersion = ReadCurrentVersion();
+        Console.WriteLine();
+        PrintEnvDetail();
+        ColorLine("  环境准备完成。若下面还有 ×，请关掉窗口重新打开再按 [6] 复查。", OkColor);
+        return EnvProblems(true).Count == 0;
+    }
+
+    static bool InstallGateway(string version, bool useMirror)
+    {
+        List<string> args = new List<string>();
+        args.Add("tool");
+        args.Add("install");
+        args.Add(version == null || version.Length == 0 ? "mcp-manager-gateway" : "mcp-manager-gateway==" + version);
+        args.Add("--python");
+        args.Add("3.13");
+        args.Add("--force");
+        if (useMirror)
+        {
+            args.Add("--index-url");
+            args.Add("https://pypi.tuna.tsinghua.edu.cn/simple");
+        }
+        Console.WriteLine("  执行: uv " + string.Join(" ", args.ToArray()));
+        string outp;
+        int code = RunUv(args.ToArray(), 1800000, out outp);
+        if (code == 0)
+        {
+            Console.WriteLine("  " + Tail(outp, 3).Replace("\n", "\n  ").Trim());
+            return true;
+        }
+        Console.WriteLine("  本轮失败（退出码 " + code + "）：" + Truncate(Tail(outp, 8), 800));
+        return false;
+    }
+
+    static bool InstallGatewayWithRetry(string version)
+    {
+        for (int i = 1; i <= 3; i++)
+        {
+            bool mirror = i >= 2;   // 第 2 次起换清华镜像，国内网络下成功率高得多
+            Console.WriteLine("  第 " + i + "/3 次尝试" + (mirror ? "（清华镜像）" : "（PyPI 官方源）") + " ...");
+            if (InstallGateway(version, mirror)) return true;
+            if (i < 3) { Console.WriteLine("  等待 5 秒后重试 ..."); Thread.Sleep(5000); }
+        }
+        return false;
+    }
+
     // ---------- 版本检查 ----------
 
     static string CheckLatestTag()
     {
         Console.WriteLine("  正在查询最新版本 ...");
+        // 绿色版没有 git 仓库，PyPI 才是它的真实发布源
+        if (!HasRepo())
+        {
+            string fromPyPI = LatestFromPyPI();
+            if (fromPyPI != null) return fromPyPI;
+        }
         string fromGit = LatestFromGit();
         if (fromGit != null) return fromGit;
         string fromApi = LatestFromApi();
@@ -416,6 +775,17 @@ public static class MmgConsole
             if (best == null || CompareVersion(v, best) > 0) best = v;
         }
         return best;
+    }
+
+    static string LatestFromPyPI()
+    {
+        string body = HttpGetText("https://pypi.org/pypi/mcp-manager-gateway/json");
+        if (body == null) return null;
+        Match m = Regex.Match(body, "\"info\"[\\s\\S]{0,600}?\"version\"\\s*:\\s*\"(\\d+\\.\\d+\\.\\d+)");
+        if (m.Success) return m.Groups[1].Value;
+        Match m2 = Regex.Match(body, "\"version\"\\s*:\\s*\"(\\d+\\.\\d+\\.\\d+)\"");
+        if (m2.Success) return m2.Groups[1].Value;
+        return null;
     }
 
     static string LatestFromApi()
@@ -531,6 +901,7 @@ public static class MmgConsole
 
     static string ReleaseNotesFromGit(string version, string fromVersion)
     {
+        if (!HasRepo()) return null;   // 绿色版没有 git 仓库，别去跑 git fetch
         int code = -1;
         Run(gitExe, new string[] { "fetch", "--tags", "--prune", "origin" }, projectDir, out code, 120000);
 
@@ -549,21 +920,27 @@ public static class MmgConsole
 
     static string HttpGetText(string url)
     {
-        try
+        // 先直连，失败再走系统代理：本机 IE 里可能残留失效的本地代理
+        for (int i = 0; i < 2; i++)
         {
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.UserAgent = "MmgConsole";
-            req.Accept = "application/vnd.github+json";
-            req.Timeout = 15000;
-            req.ReadWriteTimeout = 15000;
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            try
             {
-                return sr.ReadToEnd();
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | (SecurityProtocolType)192;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = "MmgConsole";
+                req.Accept = "application/vnd.github+json";
+                req.Timeout = 15000;
+                req.ReadWriteTimeout = 15000;
+                req.Proxy = i == 0 ? null : WebRequest.GetSystemWebProxy();
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return sr.ReadToEnd();
+                }
             }
+            catch { }
         }
-        catch { return null; }
+        return null;
     }
 
     static string JsonStringField(string json, string field)
@@ -713,7 +1090,7 @@ public static class MmgConsole
             latest = CheckLatestTag();
             if (latest == null)
             {
-                Console.WriteLine("  检查失败：无法访问 GitHub（git 与 API 均失败），升级中止。");
+                Console.WriteLine("  检查失败：无法访问发布源（绿色版查 PyPI，源码版查 GitHub），升级中止。");
                 return false;
             }
         }
@@ -738,10 +1115,16 @@ public static class MmgConsole
         }
 
         int rc0 = -1;
-        string oldHead = Run(gitExe, new string[] { "rev-parse", "HEAD" }, projectDir, out rc0, 20000);
-        if (oldHead == null || rc0 != 0) { Console.WriteLine("  读取当前提交失败，升级中止。"); return false; }
-        oldHead = oldHead.Trim();
+        string oldHead = null;
+        bool greenMode = !HasRepo();
+        if (!greenMode)
+        {
+            oldHead = Run(gitExe, new string[] { "rev-parse", "HEAD" }, projectDir, out rc0, 20000);
+            if (oldHead == null || rc0 != 0) { Console.WriteLine("  读取当前提交失败，升级中止。"); return false; }
+            oldHead = oldHead.Trim();
+        }
 
+        string oldVersion = currentVersion;
         StopService();
 
         string backup = BackupData();
@@ -751,6 +1134,33 @@ public static class MmgConsole
             return false;
         }
         Console.WriteLine("  数据已备份到: " + backup);
+
+        if (greenMode)
+        {
+            // 绿色版：没有源码仓库，直接用 PyPI 上的新版本覆盖安装
+            Console.WriteLine();
+            Console.WriteLine("  绿色版模式：从 PyPI 安装 v" + latest + " ...");
+            if (!ReinstallTool(latest))
+            {
+                Console.WriteLine("  安装新版本失败，恢复原版本 v" + oldVersion + " ...");
+                if (oldVersion != "(未知)") ReinstallTool(oldVersion);
+                StartService();
+                return false;
+            }
+            currentVersion = ReadCurrentVersion();
+            Console.WriteLine("  工具版本已更新为: " + currentVersion);
+            if (!StartService())
+            {
+                Console.WriteLine("  启动失败，回退到原版本 v" + oldVersion + " ...");
+                if (oldVersion != "(未知)") ReinstallTool(oldVersion);
+                RestoreData(backup);
+                StartService();
+                return false;
+            }
+            Console.WriteLine();
+            Console.WriteLine("  升级完成：" + currentVersion + "  备份: " + backup);
+            return true;
+        }
 
         Console.WriteLine();
         Console.WriteLine("  拉取标签 ...");
@@ -791,6 +1201,17 @@ public static class MmgConsole
 
     static bool ReinstallTool()
     {
+        return ReinstallTool(null);
+    }
+
+    // version 为 null 表示按当前位置重装（源码版=editable 当前目录，绿色版=PyPI 最新）
+    static bool ReinstallTool(string version)
+    {
+        if (!HasRepo())
+        {
+            Console.WriteLine("  绿色版：从 PyPI 重装" + (version == null ? "最新版" : " v" + version) + " ...");
+            return InstallGatewayWithRetry(version);
+        }
         for (int attempt = 1; attempt <= 3; attempt++)
         {
             Console.WriteLine("  重装工具（第 " + attempt + " 次）...");
@@ -937,10 +1358,16 @@ public static class MmgConsole
             PrintStatus();
             return true;
         }
-        if (!File.Exists(mmgPath))
+        if (!MmgOk())
         {
             Console.WriteLine("  找不到 mmg.exe: " + mmgPath);
-            Console.WriteLine("  请先执行: uv tool install --editable . --python 3.13");
+            List<string> probs = EnvProblems(true);
+            if (probs.Count > 0)
+            {
+                Console.WriteLine("  运行环境还没准备好，缺少: " + string.Join("、", probs.ToArray()));
+                Console.WriteLine("  回到菜单按 [6] 可检测并一键安装（uv → Python 3.13 → mmg）。");
+            }
+            Console.WriteLine("  手动命令: uv tool install mcp-manager-gateway --python 3.13");
             return false;
         }
         try { if (!Directory.Exists(homeDir)) Directory.CreateDirectory(homeDir); } catch { }
