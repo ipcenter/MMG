@@ -1,6 +1,11 @@
 ﻿# mmg-daemon.ps1 - mmg serve 守护进程
 # 职责：登录后拉起 mmg serve；进程异常退出时按退避策略自动重启；绝不重复拉起双实例。
 # 兼容 Windows PowerShell 5.1（自启项调用的是 powershell.exe）。
+# 可选参数：控制台 [1] 启动服务时传入生效配置；登录自启时不传，走 .env / 默认值。
+param(
+    [string]$DataDir,
+    [string]$Port
+)
 $ErrorActionPreference = 'Stop'
 
 $scriptDir = $PSScriptRoot
@@ -70,6 +75,13 @@ function Read-EnvConfig {
 }
 
 $cfg = Read-EnvConfig
+# 命令行参数优先于 .env：绿色版没有 .env，靠默认值会把数据目录落到 ~\.mcp-manager，
+# 与控制台显示的 <程序目录>\data 不一致，这里以控制台传入的为准。
+if ($DataDir) { $cfg['DATA_DIR'] = $DataDir }
+if ($Port) {
+    $cfg['PORT'] = $Port
+    $cfg['PUBLIC_URL'] = 'http://' + $cfg['HOST'] + ':' + $Port
+}
 $env:HOST = $cfg['HOST']
 $env:PORT = $cfg['PORT']
 $env:PUBLIC_URL = $cfg['PUBLIC_URL']

@@ -26,7 +26,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.4";
+    const string ConsoleVersion = "1.0.5";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";
@@ -85,7 +85,7 @@ public static class MmgConsole
             else if (arg == "off" || arg == "disable" || arg == "0") ok = DisableAutostart();
             else
             {
-                Console.WriteLine("  当前自启: " + (AutostartEnabled() ? "已开启" : "未开启"));
+                Console.WriteLine("  当前自启: " + AutostartText());
                 Console.WriteLine("  用法: MMG控制台.exe /autostart on|off");
             }
             return ok ? 0 : 1;
@@ -300,7 +300,22 @@ public static class MmgConsole
         Console.WriteLine("   版本: " + currentVersion);
         int daemon = ReadDaemonPid();
         if (daemon > 0) Console.WriteLine("   守护: PID " + daemon + (ProcessExists(daemon) ? "（存活）" : "（已失效，残留记录）"));
-        Console.WriteLine("   自启: " + (AutostartEnabled() ? "已开启（登录时自动启动）" : "未开启"));
+        // 自启要看两层：Run 键（是否注册）+ StartupApproved（是否被系统/安全软件禁用）。
+        // 只看 Run 键会把"注册了但被禁用"误报成"已开启"，用户以为会自启，登录后其实一动不动。
+        switch (AutostartState())
+        {
+            case 2:
+                ColorLine("   自启: 已开启（登录时自动启动）", OkColor);
+                break;
+            case 1:
+                string since = AutostartDisabledAt();
+                ColorLine("   自启: 已注册但被系统/安全软件禁用，登录不会启动" +
+                          (since != null ? "（禁用时间 " + since + "）" : "") + "  按 [5] 重新启用", StoppedColor);
+                break;
+            default:
+                ColorLine("   自启: 未开启", WarnColor);
+                break;
+        }
         if (EnvProblems(false).Count == 0)
             ColorLine("   环境: 就绪（uv + Python 3.13 + mmg）", OkColor);
         else
@@ -362,12 +377,96 @@ public static class MmgConsole
     }
 
     const string AutostartKeyPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const string AutostartApprovedPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
     const string AutostartValueName = "mmg-gateway";
 
+    // 自启三态：0=未注册  1=已注册但被禁用  2=正常启用
+    static int AutostartState()
+    {
+        bool registered = false;
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AutostartKeyPath))
+            {
+                if (key != null)
+                {
+                    object v = key.GetValue(AutostartValueName);
+                    registered = v != null && v.ToString().Length > 0;
+                }
+            }
+        }
+        catch { }
+        if (!registered) return 0;
+
+        // 任务管理器/360 的"禁用启动项"不改 Run 键，而是在 StartupApproved 里写首字节 03
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AutostartApprovedPath))
+            {
+                if (key == null) return 2;
+                byte[] b = key.GetValue(AutostartValueName) as byte[];
+                if (b == null || b.Length < 1) return 2;
+                return b[0] == 0x03 ? 1 : 2;
+            }
+        }
+        catch { return 2; }
+    }
+
+    // 被禁用时 StartupApproved 里存有禁用时刻（第 4 字节起的 8 字节 FILETIME），解码出来便于对账
+    static string AutostartDisabledAt()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AutostartApprovedPath))
+            {
+                if (key == null) return null;
+                byte[] b = key.GetValue(AutostartValueName) as byte[];
+                if (b == null || b.Length < 12 || b[0] != 0x03) return null;
+                long ft = BitConverter.ToInt64(b, 4);
+                if (ft <= 0) return null;
+                return DateTime.FromFileTime(ft).ToString("yyyy-MM-dd HH:mm");
+            }
+        }
+        catch { return null; }
+    }
+
+    // 把"已禁用"标记改回启用（首字节 02）
+    static void ClearAutostartDisabled()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AutostartApprovedPath))
+            {
+                if (key == null) return;
+                byte[] enabled = new byte[12];
+                enabled[0] = 0x02;
+                key.SetValue(AutostartValueName, enabled, RegistryValueKind.Binary);
+            }
+        }
+        catch { }
+    }
+
+    static string AutostartText()
+    {
+        switch (AutostartState())
+        {
+            case 2: return "已开启（登录时自动启动）";
+            case 1:
+                string since = AutostartDisabledAt();
+                return "已注册但被系统/安全软件禁用" + (since != null ? "（禁用时间 " + since + "）" : "");
+            default: return "未开启";
+        }
+    }
+
     // 自启项指向守护脚本：登录后由 mmg-daemon.ps1 拉起 mmg serve 并看护
+    static string DaemonScript()
+    {
+        return Path.Combine(projectDir, "deploy\\windows\\mmg-daemon.ps1");
+    }
+
     static string AutostartCommand()
     {
-        string script = Path.Combine(projectDir, "deploy\\windows\\mmg-daemon.ps1");
+        string script = DaemonScript();
         string ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
                                  "WindowsPowerShell\\v1.0\\powershell.exe");
         if (!File.Exists(ps)) ps = "powershell.exe";
@@ -378,7 +477,11 @@ public static class MmgConsole
     {
         while (true)
         {
-            Console.WriteLine("  当前自启: " + (AutostartEnabled() ? "已开启（登录时自动启动）" : "未开启"));
+            int state = AutostartState();
+            Console.Write("  当前自启: ");
+            if (state == 2) ColorLine(AutostartText(), OkColor);
+            else if (state == 1) ColorLine(AutostartText(), StoppedColor);
+            else ColorLine(AutostartText(), WarnColor);
             Console.WriteLine();
             Console.WriteLine("  [1] 开启自启");
             Console.WriteLine("  [2] 关闭自启");
@@ -397,7 +500,7 @@ public static class MmgConsole
 
     static bool EnableAutostart()
     {
-        string script = Path.Combine(projectDir, "deploy\\windows\\mmg-daemon.ps1");
+        string script = DaemonScript();
         if (!File.Exists(script))
         {
             Console.WriteLine("  找不到守护脚本，无法设置自启: " + script);
@@ -418,14 +521,28 @@ public static class MmgConsole
             return false;
         }
 
-        if (!AutostartEnabled())
+        // 关键：光写 Run 键不够。若该项曾被杀毒/优化软件禁用，StartupApproved 里留着 03，
+        // 登录时系统仍会跳过它 —— 必须同时把这个标记改回启用。
+        ClearAutostartDisabled();
+
+        int state = AutostartState();
+        if (state == 0)
         {
             Console.WriteLine("  写入后回读失败：多半是 360 等安全软件拦截了开机启动项。");
             Console.WriteLine("  请把本程序加入 360 信任后再试。");
+            Diag("ERROR", "自启", "写入 Run 键后回读为空，疑似被安全软件拦截");
             return false;
         }
-        Console.WriteLine("  已开启自启（HKCU\\...\\Run\\" + AutostartValueName + "）");
+        if (state == 1)
+        {
+            Console.WriteLine("  自启项已注册，但仍被系统/安全软件标记为禁用（StartupApproved 里为 03）。");
+            Console.WriteLine("  请到 任务管理器 → 启动应用，或 360 → 开机加速 里把 mmg-gateway 设为允许。");
+            Diag("ERROR", "自启", "StartupApproved 仍为禁用，清标记失败（可能被安全软件保护）");
+            return false;
+        }
+        Console.WriteLine("  已开启自启（HKCU\\...\\Run\\" + AutostartValueName + "，并已清掉系统禁用标记）");
         Console.WriteLine("    " + cmd);
+        Diag("INFO", "自启", "已开启并清除 StartupApproved 禁用标记: " + cmd);
         Console.WriteLine();
         Console.WriteLine("  说明：下次登录 Windows 时由守护脚本拉起服务，崩溃后自动重拉。");
         Console.WriteLine("  当前服务若是控制台手动启动的，两者不会冲突（守护发现端口已占用会等待）。");
@@ -440,18 +557,25 @@ public static class MmgConsole
             {
                 if (key != null) key.DeleteValue(AutostartValueName, false);
             }
+            // 一并清掉 StartupApproved 里的残留标记，否则下次开启时要多绕一道
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AutostartApprovedPath, true))
+            {
+                if (key != null) key.DeleteValue(AutostartValueName, false);
+            }
         }
         catch (Exception ex)
         {
             Console.WriteLine("  删除注册表项失败: " + ex.Message);
             return false;
         }
-        if (AutostartEnabled())
+        if (AutostartState() != 0)
         {
             Console.WriteLine("  删除后回读仍存在，可能被安全软件保护，请手动在注册表删除。");
+            Diag("ERROR", "自启", "删除后回读仍存在");
             return false;
         }
         Console.WriteLine("  已关闭自启（下次登录不再自动启动）。");
+        Diag("INFO", "自启", "已关闭");
         Console.WriteLine("  注意：正在运行的守护进程不会因此停止，需要停服请用 [2]。");
         return true;
     }
@@ -1814,6 +1938,85 @@ public static class MmgConsole
     const int StartAttempts = 3;
     const int StartRetryDelaySec = 6;
 
+    // 通过 mmg-daemon.ps1 分离启动服务。
+    // 关键在"分离"：Process.Start 拉起的子进程会继承本控制台的控制台窗口，
+    // 用户直接点 X 关窗口时，Windows 会把整棵进程树一起收掉（历史故障：
+    // 22:53:33 IOException 管道另一端无进程，随后服务消失）。
+    // 这里改用 WMI Win32_Process.Create 启动 ps1，进程挂在 WmiPrvSE 下、不继承本控制台，
+    // 关窗口不影响服务；守护脚本再负责崩溃重启。
+    static bool StartViaDaemon()
+    {
+        string script = DaemonScript();
+        string ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
+                                 "WindowsPowerShell\\v1.0\\powershell.exe");
+        if (!File.Exists(ps)) ps = "powershell.exe";
+
+        // 已有守护在跑（例如上次会话留下的），不用再拉一个，等它把服务顶起来即可
+        int existing = ReadDaemonPid();
+        bool daemonAlive = existing > 0 && ProcessExists(existing);
+        if (daemonAlive)
+        {
+            Diag("INFO", "启动", "已有守护进程 PID " + existing + "，等待其拉起服务");
+            Console.WriteLine("  已有守护进程在运行（PID " + existing + "），等待它拉起服务 ...");
+        }
+        else
+        {
+            // 绿色版没有 .env，光靠脚本默认值会把数据目录落到 ~\.mcp-manager；
+            // 这里把控制台算出来的生效配置直接传进去，两边看的是同一份数据。
+            string cmdline = "\"" + ps + "\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
+                             script + "\" -DataDir \"" + dataDir + "\" -Port " + port;
+            DiagSep("通过守护进程启动服务");
+            Diag("INFO", "启动", "守护命令行: " + cmdline);
+            int daemonPid = 0;
+            try
+            {
+                using (ManagementClass mc = new ManagementClass("Win32_Process"))
+                using (ManagementBaseObject inParams = mc.GetMethodParameters("Create"))
+                {
+                    inParams["CommandLine"] = cmdline;
+                    inParams["CurrentDirectory"] = Path.Combine(projectDir, "deploy\\windows");
+                    using (ManagementBaseObject outParams = mc.InvokeMethod("Create", inParams, null))
+                    {
+                        uint ret = Convert.ToUInt32(outParams["ReturnValue"]);
+                        if (ret != 0)
+                        {
+                            Diag("ERROR", "启动", "WMI 创建守护进程失败，ReturnValue=" + ret);
+                            return false;
+                        }
+                        daemonPid = Convert.ToInt32(outParams["ProcessId"]);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Diag("ERROR", "启动", "WMI 创建守护进程异常: " + ex.Message);
+                return false;
+            }
+            Diag("INFO", "启动", "守护进程已创建 PID " + daemonPid + "（分离运行，不随控制台退出）");
+            Console.WriteLine("  已通过守护进程拉起服务（守护 PID " + daemonPid + "，独立于控制台，关闭本窗口不影响服务）");
+        }
+
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 120000)
+        {
+            Thread.Sleep(500);
+            if (IsPortOpen() && HealthOk())
+            {
+                Console.WriteLine("  启动成功  用时 " + (sw.ElapsedMilliseconds / 1000.0).ToString("0.0") + " 秒  →  " + publicUrl);
+                Diag("INFO", "启动", "守护模式就绪，用时 " + sw.ElapsedMilliseconds + "ms，监听 PID " + Join(ListenerPids()) +
+                                   "，服务输出 " + Path.Combine(homeDir, "mmg-serve.out.log"));
+                PrintStatus();
+                return true;
+            }
+            Console.Write("\r  等待就绪 ... " + (sw.ElapsedMilliseconds / 1000) + " 秒     ");
+        }
+        Console.Write("\r" + new string(' ', 40) + "\r");
+        Console.WriteLine("  等待 120 秒仍未就绪，守护日志: " + Path.Combine(homeDir, "daemon.log"));
+        Diag("WARN", "启动", "守护模式 120 秒未就绪，端口通=" + IsPortOpen());
+        ShowLogTail(Path.Combine(homeDir, "mmg-serve.err.log"));
+        return false;
+    }
+
     static bool StartService()
     {
         Console.WriteLine();
@@ -1849,6 +2052,19 @@ public static class MmgConsole
             return false;
         }
         try { if (!Directory.Exists(homeDir)) Directory.CreateDirectory(homeDir); } catch { }
+
+        // 首选走守护进程启动：服务不挂在控制台的控制台上，关掉本窗口不会连带杀死服务，
+        // 还额外得到崩溃自动重拉。守护脚本缺失（极简部署）时降级为直接启动。
+        if (File.Exists(DaemonScript()))
+        {
+            if (StartViaDaemon()) return true;
+            Console.WriteLine("  守护方式启动未成功，改用直接启动 ...");
+            Diag("WARN", "启动", "守护方式未成功，降级为直接启动");
+        }
+        else
+        {
+            Diag("WARN", "启动", "找不到守护脚本 " + DaemonScript() + "，改用直接启动");
+        }
 
         for (int attempt = 1; attempt <= StartAttempts; attempt++)
         {

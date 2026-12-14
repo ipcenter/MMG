@@ -1,4 +1,4 @@
-# MMG 控制台 v1.0.4 绿色版
+# MMG 控制台 v1.0.5 绿色版
 
 单文件、免安装、删除即卸载。双击 `MMG控制台.exe` 就能用。
 
@@ -83,7 +83,12 @@ MMG控制台.exe /log          查看全链路诊断日志
   [0] 退出
 ```
 
-颜色含义：**绿色**＝运行中且健康 / 已停止项里的"环境就绪"；**黄色**＝端口通但 `/healthz` 未通过 / 菜单项；**红色**＝已停止 / 环境缺件。
+颜色含义：**绿色**＝运行中且健康 / 自启正常；**黄色**＝端口通但 `/healthz` 未通过 / 菜单项 / 未开启自启；**红色**＝已停止 / 环境缺件 / 自启被系统禁用。
+
+## v1.0.5 修掉的两个坑
+
+1. **自启显示"已开启"，登录后却一动不动**：以前只查 `HKCU\...\Run` 有没有那条值。可任务管理器/360 的"禁用启动项"并不删这条值，而是在 `...\Explorer\StartupApproved\Run` 里把首字节写成 `03`，系统登录时会跳过它。现在两层都查——被禁用时红字显示「已注册但被系统/安全软件禁用，登录不会启动」并附禁用时间；按 `[5]` 重新开启会顺手把禁用标记清成启用。
+2. **关掉控制台窗口，服务跟着死**：以前 `[1]` 是在控制台里直接拉起 mmg，子进程挂在同一个控制台窗口上，点 X 关窗时 Windows 把整棵进程树一起收掉（历史现场：`IOException: 管道的另一端上无任何进程` 后服务消失）。现在 `[1]` 改为经 `mmg-daemon.ps1` 分离启动（WMI 创建，父进程是 `WmiPrvSE.exe`，不继承控制台），关窗口服务照跑，白得崩溃自动重启。守护脚本新增 `-DataDir` / `-Port` 参数，绿色版没有 `.env` 也能对着控制台显示的那份数据启动。
 
 绿色版没有 `.git` 源码仓库，升级走 PyPI（先试 `uv tool install mcp-manager-gateway==<版本> --force`，uv 被拦就自动改走 venv + pip）；从源码仓库跑的话仍走 git 标签快进。
 
@@ -100,7 +105,8 @@ MMG控制台.exe /log          查看全链路诊断日志
 | **`data\logs\console\console-YYYYMMDD.log`** | **控制台全链路诊断日志（按天），排查先看这个** |
 | `data\logs\console\mmg-*.log` | 服务启动与崩溃输出 |
 | `data\logs\console\upgrade-*.log` | 升级全过程 |
-| `%USERPROFILE%\.mcp-manager\daemon.log` | 守护进程 |
+| `%USERPROFILE%\.mcp-manager\daemon.log` | 守护进程：每次拉起/退出、退避重启、端口被外部占用时待机 |
+| `%USERPROFILE%\.mcp-manager\mmg-serve.out.log` | 守护拉起的服务 stdout |
 | `%USERPROFILE%\.mcp-manager\mmg-serve.err.log` | 守护拉起的子进程 stderr（崩溃现场） |
 
 ### 诊断日志记了什么（v1.0.4）
@@ -141,4 +147,4 @@ MMG 控制台诊断日志  v1.0.4  机器 XY-S  用户 Administrator
 
 ## 版本
 
-控制台 `v1.0.4`，配套服务端 `1.6.9`。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。
+控制台 `v1.0.5`，配套服务端 `1.6.9`。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。

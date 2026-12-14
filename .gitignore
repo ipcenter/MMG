@@ -20,3 +20,7 @@ example/
 
 # 覆盖运行中 exe 时留下的临时改名
 MMG控制台.old.exe
+
+# 控制台/守护的运行时状态文件
+deploy/windows/.mmg-instance.json
+deploy/windows/.mmg-user-stop
