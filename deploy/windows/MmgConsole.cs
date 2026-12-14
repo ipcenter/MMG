@@ -26,7 +26,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.5";
+    const string ConsoleVersion = "1.0.6";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";
@@ -65,6 +65,7 @@ public static class MmgConsole
         Diag("INFO", "主控", "mmg=" + mmgPath + "  uv=" + (uvExe ?? "(未找到)") + "  git=" + gitExe);
         Diag("INFO", "主控", "监听配置 " + host + ":" + port + "  服务端版本=" + currentVersion);
         if (dataDirNote != null) Diag("WARN", "配置", dataDirNote);
+        MigrateAutostartCommand();
         string mode = args.Length > 0 ? args[0].TrimStart('-', '/').ToLowerInvariant() : "";
         if (mode == "version") { Console.WriteLine(ConsoleVersion); return 0; }
         if (mode == "netcheck") { NetCheck(); return 0; }
@@ -464,13 +465,56 @@ public static class MmgConsole
         return Path.Combine(projectDir, "deploy\\windows\\mmg-daemon.ps1");
     }
 
+    // 无窗口启动器（GUI 子系统）。自启必须走它，否则 Win11 会把控制台委派给 Windows 终端，
+    // -WindowStyle Hidden 失效，登录后弹一个空白的「Windows PowerShell 5.1」窗口。
+    static string DaemonLauncher()
+    {
+        return Path.Combine(projectDir, "MMG守护.exe");
+    }
+
     static string AutostartCommand()
     {
+        string launcher = DaemonLauncher();
+        if (File.Exists(launcher)) return "\"" + launcher + "\"";
+        // 极少数情况（只拷了 exe 没拷启动器）退回旧写法，并明确告知会弹窗
         string script = DaemonScript();
         string ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
                                  "WindowsPowerShell\\v1.0\\powershell.exe");
         if (!File.Exists(ps)) ps = "powershell.exe";
         return "\"" + ps + "\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script + "\"";
+    }
+
+    // 旧版本把 powershell 命令直接写进 Run 键，登录后必弹控制台窗口。
+    // 启动时若发现是旧写法而启动器已就位，就地换成新写法（不动 StartupApproved 的启用状态）。
+    static void MigrateAutostartCommand()
+    {
+        try
+        {
+            if (AutostartState() == 0) return;
+            string launcher = DaemonLauncher();
+            if (!File.Exists(launcher)) return;
+            string current = null;
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AutostartKeyPath))
+            {
+                if (key != null) current = key.GetValue(AutostartValueName) as string;
+            }
+            if (string.IsNullOrEmpty(current)) return;
+            if (current.IndexOf("MMG守护.exe", StringComparison.OrdinalIgnoreCase) >= 0) return;
+            if (current.IndexOf("mmg-daemon.ps1", StringComparison.OrdinalIgnoreCase) < 0
+                && current.IndexOf("powershell", StringComparison.OrdinalIgnoreCase) < 0) return;
+            string cmd = AutostartCommand();
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AutostartKeyPath))
+            {
+                if (key == null) return;
+                key.SetValue(AutostartValueName, cmd, RegistryValueKind.String);
+            }
+            ClearAutostartDisabled();
+            Diag("INFO", "自启", "已把旧的自启项（powershell 直启，登录会弹窗）迁移为无窗口启动器: " + cmd);
+        }
+        catch (Exception ex)
+        {
+            Diag("WARN", "自启", "迁移自启项失败: " + ex.Message);
+        }
     }
 
     static void AutostartMenu()
@@ -505,6 +549,14 @@ public static class MmgConsole
         {
             Console.WriteLine("  找不到守护脚本，无法设置自启: " + script);
             return false;
+        }
+        if (!File.Exists(DaemonLauncher()))
+        {
+            Console.WriteLine("  缺少无窗口启动器: " + DaemonLauncher());
+            Console.WriteLine("  没有它也能自启，但登录后会弹一个 PowerShell 窗口。请重新解压完整的绿色版，");
+            Console.WriteLine("  或把 MMG守护.exe 放到控制台同目录后重试。");
+
+            Diag("WARN", "自启", "缺少 MMG守护.exe，自启将退回 powershell 直启（登录会弹窗）");
         }
         string cmd = AutostartCommand();
         try

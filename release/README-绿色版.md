@@ -1,4 +1,4 @@
-# MMG 控制台 v1.0.5 绿色版
+# MMG 控制台 v1.0.6 绿色版
 
 单文件、免安装、删除即卸载。双击 `MMG控制台.exe` 就能用。
 
@@ -10,6 +10,7 @@
 
 ```
 MMG控制台.exe              主程序，双击运行
+MMG守护.exe                登录自启用的无窗口启动器（GUI 子系统，不建控制台）
 README-绿色版.md           本说明
 deploy\windows\            控制台与服务端共用的部署资源
   mmg-daemon.ps1           登录自启时用的守护脚本（异常退出自动重启）
@@ -92,6 +93,19 @@ MMG控制台.exe /log          查看全链路诊断日志
 
 绿色版没有 `.git` 源码仓库，升级走 PyPI（先试 `uv tool install mcp-manager-gateway==<版本> --force`，uv 被拦就自动改走 venv + pip）；从源码仓库跑的话仍走 git 标签快进。
 
+## v1.0.6 修掉的坑：登录弹一个空白 PowerShell 窗口
+
+**现象**：每次登录 Windows，屏幕上都冒出一个标题为「Windows PowerShell 5.1」的空终端窗口，里面只有一个光标，没有任何输出。
+
+**原因**：自启项以前直接写 `powershell.exe -WindowStyle Hidden -File mmg-daemon.ps1`。powershell 是控制台子系统程序，Explorer 拉起它时**先创建一个可见的控制台**，powershell 随后才执行 `-WindowStyle Hidden` 去隐藏；而 Win11 的默认终端（Windows Terminal）会把这个控制台接过去显示，隐藏动作作用在旧的窗口句柄上，于是窗口留在屏幕上。实测：按 Run 键方式启动必然多出一个终端窗口。
+
+**修法**：新增 `MMG守护.exe`（GUI 子系统，`deploy\windows\MmgDaemonLauncher.cs`）。它自身不创建控制台，用 `CREATE_NO_WINDOW` 拉起守护脚本——控制台窗口从诞生那一刻就不存在，Windows 终端没有东西可接管。实测同一操作零窗口。
+
+- 自启项现在写的是 `"<程序目录>\MMG守护.exe"`，不再出现 powershell 字样；
+- 控制台启动时会自动把旧的 powershell 写法迁成新写法（不改变启用状态，并顺带清掉系统禁用标记）；
+- 启动器拉起失败会写 `%USERPROFILE%\.mcp-manager\launcher.log`（例如目录结构不完整、找不到 `mmg-daemon.ps1`）；
+- 万一只拷了 `MMG控制台.exe` 没拷 `MMG守护.exe`，自启会退回旧写法，并在菜单里明确提示"登录后会弹 PowerShell 窗口"。
+
 ## 配置
 
 不建 `.env` 也能跑：默认 `127.0.0.1:8765`，数据落在 `<程序目录>\data`。
@@ -106,6 +120,7 @@ MMG控制台.exe /log          查看全链路诊断日志
 | `data\logs\console\mmg-*.log` | 服务启动与崩溃输出 |
 | `data\logs\console\upgrade-*.log` | 升级全过程 |
 | `%USERPROFILE%\.mcp-manager\daemon.log` | 守护进程：每次拉起/退出、退避重启、端口被外部占用时待机 |
+| `%USERPROFILE%\.mcp-manager\launcher.log` | 自启启动器（v1.0.6）：每次登录拉起守护的 pid、脚本路径，失败原因 |
 | `%USERPROFILE%\.mcp-manager\mmg-serve.out.log` | 守护拉起的服务 stdout |
 | `%USERPROFILE%\.mcp-manager\mmg-serve.err.log` | 守护拉起的子进程 stderr（崩溃现场） |
 

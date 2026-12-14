@@ -43,3 +43,35 @@ try {
 
 $info = Get-Item -LiteralPath $target
 Write-Output ("产物大小: " + $info.Length + " 字节")
+
+# ---------------------------------------------------------------
+# 顺带编译无窗口启动器 MMG守护.exe（GUI 子系统，自启用，避免登录弹终端窗口）
+# ---------------------------------------------------------------
+$launcherSrc = Join-Path $here 'MmgDaemonLauncher.cs'
+if (Test-Path -LiteralPath $launcherSrc) {
+    $lbytes = [System.IO.File]::ReadAllBytes($launcherSrc)
+    if (-not ($lbytes[0] -eq 0xEF -and $lbytes[1] -eq 0xBB -and $lbytes[2] -eq 0xBF)) {
+        $ltext = [System.IO.File]::ReadAllText($launcherSrc, [System.Text.UTF8Encoding]::new($false))
+        [System.IO.File]::WriteAllText($launcherSrc, $ltext, (New-Object System.Text.UTF8Encoding($true)))
+        Write-Output '已为启动器源码补上 UTF-8 BOM'
+    }
+    $launcherTarget = Join-Path $project 'MMG守护.exe'
+    $ltemp = Join-Path ([System.IO.Path]::GetTempPath()) 'MMG守护.build.exe'
+    $largs = @('/nologo', '/codepage:65001', '/target:winexe', "/out:$ltemp")
+    if (Test-Path -LiteralPath $icon) { $largs += "/win32icon:$icon" }
+    $largs += $launcherSrc
+    & $csc @largs
+    if ($LASTEXITCODE -ne 0) { throw "启动器编译失败，退出码 $LASTEXITCODE" }
+    try {
+        Copy-Item -LiteralPath $ltemp -Destination $launcherTarget -Force
+    } catch {
+        $lold = Join-Path $project 'MMG守护.old.exe'
+        if (Test-Path -LiteralPath $lold) { Remove-Item -LiteralPath $lold -Force -ErrorAction SilentlyContinue }
+        Rename-Item -LiteralPath $launcherTarget -NewName 'MMG守护.old.exe' -Force
+        Copy-Item -LiteralPath $ltemp -Destination $launcherTarget -Force
+        Write-Output "启动器被占用，已用新版替换（旧版改名 MMG守护.old.exe）"
+    }
+    Write-Output ("已生成: $launcherTarget  " + (Get-Item -LiteralPath $launcherTarget).Length + " 字节")
+} else {
+    Write-Output "跳过启动器编译：找不到 MmgDaemonLauncher.cs"
+}
