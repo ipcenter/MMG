@@ -28,7 +28,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.12";
+    const string ConsoleVersion = "1.0.13";
     const string UpstreamOrigin = "https://github.com/eraycc/mcp-manager-gateway.git";
     static string host = "127.0.0.1";
     static string port = "8765";
@@ -78,6 +78,7 @@ public static class MmgConsole
         if (mode == "status") { ShowHeader(); PrintStatus(); Console.WriteLine(); Console.WriteLine("按回车退出..."); Console.ReadLine(); return 0; }
         if (mode == "start") { return StartService() ? 0 : 1; }
         if (mode == "stop") { return StopService() ? 0 : 1; }
+        if (mode == "restart") { return RestartService() ? 0 : 1; }
         if (mode == "check") { Console.WriteLine(); ShowHeader(); PrintStatus(); Console.WriteLine(); return CheckUpdates() ? 0 : 1; }
         if (mode == "upgrade") { Console.WriteLine(); ShowHeader(); return Upgrade() ? 0 : 1; }
         if (mode == "install-upstream") { return InstallUpstreamSource(false) ? 0 : 1; }
@@ -310,6 +311,7 @@ public static class MmgConsole
             ColorLine("  [6] 环境检测与准备（uv / Python 3.13 / mmg）", MenuColor);
             ColorLine("  [7] 查看诊断日志（排查问题用）", MenuColor);
             ColorLine("  [8] 下载/安装上游 mcp-manager-gateway 源码（首次使用）", MenuColor);
+            ColorLine("  [9] 重启服务（停止后重新启动）", MenuColor);
             ColorLine("  [R] 刷新状态", MenuColor);
             ColorLine("  [0] 退出", MenuColor);
             Console.WriteLine();
@@ -327,8 +329,9 @@ public static class MmgConsole
             else if (input == "6") { Console.WriteLine(); EnvMenu(); }
             else if (input == "7") ShowDiagLog();
             else if (input == "8") InstallUpstreamSource(true);
+            else if (input == "9") RestartService();
             else if (input.Equals("r", StringComparison.OrdinalIgnoreCase) || input.Length == 0) continue;
-            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、6、7、8、R 或 0。"); Thread.Sleep(800); }
+            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、6、7、8、9、R 或 0。"); Thread.Sleep(800); }
         }
     }
 
@@ -386,6 +389,8 @@ public static class MmgConsole
         else ColorLine("   上游源码: " + projectDir, OkColor);
         if (dataDirNote != null) ColorLine("   提示: " + dataDirNote, WarnColor);
         if (protectedDirNote != null) ColorLine("   提示: " + protectedDirNote, WarnColor);
+        MmgOk();
+        if (mmgBrokenNote != null) ColorLine("   提示: " + mmgBrokenNote, WarnColor);
     }
 
     // ---------- 配色 ----------
@@ -1185,12 +1190,17 @@ public static class MmgConsole
     // 升级时 uv tool install --editable 会把新版装到 ~\.local\bin\mmg.exe，
     // 而机器上若残留旧的 venv 安装（~\.mcp-manager\venv\Scripts\mmg.exe，例如 1.6.9），
     // 之前固定在旧路径上就会一直显示旧版本、甚至直接拉起旧版服务。
-    // 两处都有时各跑一次 --version 取高版本（结果缓存，venv 与 uv 目录版本相同时优先 uv 目录）。
+    // 候选逐个跑 --version 探测：取版本号最高且能正常运行的那个（结果缓存，重装后清空）。
+    // 若 ~\.local\bin\mmg.exe 存在但探测失败（editable 指向的源码目录被删除/移动），
+    // 记入 mmgBrokenNote 提醒用户按 [8] 重装源码修复。
+    static string mmgBrokenNote;
     static bool MmgOk()
     {
+        mmgBrokenNote = null;
         List<string> cands = new List<string>();
         string uvBin = UvBinMmgPath();
-        if (File.Exists(uvBin)) cands.Add(uvBin);
+        bool uvExists = File.Exists(uvBin);
+        if (uvExists) cands.Add(uvBin);
         string venv = VenvMmgPath();
         if (File.Exists(venv) && !cands.Contains(venv)) cands.Add(venv);
         if (cands.Count == 0)
@@ -1199,19 +1209,28 @@ public static class MmgConsole
             if (alt != null) { mmgPath = alt; return true; }
             return false;
         }
-        string best = cands[0];
-        if (cands.Count > 1)
+        string best = null;
+        string bestVer = null;
+        foreach (string c in cands)
         {
-            string bestVer = ProbeMmgVersion(best);
-            for (int i = 1; i < cands.Count; i++)
+            string v = ProbeMmgVersion(c);
+            if (v == null)
             {
-                string v = ProbeMmgVersion(cands[i]);
-                if (v != null && (bestVer == null || CompareVersion(v, bestVer) > 0))
-                {
-                    best = cands[i];
-                    bestVer = v;
-                }
+                if (uvExists && c.Equals(uvBin, StringComparison.OrdinalIgnoreCase))
+                    mmgBrokenNote = "uv 安装的 " + uvBin + " 运行异常（editable 指向的源码目录可能已删除/移动），按 [8] 重新下载源码可修复";
+                continue;
             }
+            if (best == null || CompareVersion(v, bestVer) > 0)
+            {
+                best = c;
+                bestVer = v;
+            }
+        }
+        if (best == null)
+        {
+            // 全部候选都跑不起来：保留第一个路径方便报错时展示，但返回 false 让上层走"环境未就绪"提示
+            mmgPath = cands[0];
+            return false;
         }
         mmgPath = best;
         return true;
@@ -2774,7 +2793,7 @@ public static class MmgConsole
             // 这里把控制台算出来的生效配置直接传进去，两边看的是同一份数据。
             string cmdline = "\"" + ps + "\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
                              script + "\" -DataDir \"" + dataDir + "\" -Port " + port +
-                             " -Mmg \"" + mmgPath + "\"";
+                             " -MmgExe \"" + mmgPath + "\"";
             DiagSep("通过守护进程启动服务");
             Diag("INFO", "启动", "守护命令行: " + cmdline);
             int daemonPid = 0;
@@ -2845,6 +2864,36 @@ public static class MmgConsole
             Console.WriteLine("  服务已经在运行，无需重复启动。");
             PrintStatus();
             return true;
+        }
+        // 上游源码缺失检测：没装 mcp-manager-gateway 源码时先提示并可直接安装，
+        // 避免拿旧版 venv/PyPI 网关去起服务，或 uv editable 指向已删除目录时启动失败。
+        MmgOk();
+        if (!HasRepo())
+        {
+            Console.WriteLine("  [检测] 上游源码未安装: " + projectDir + " 不存在。");
+            if (mmgBrokenNote != null) Console.WriteLine("  注意: " + mmgBrokenNote + "。");
+            Console.WriteLine("  当前可用网关: " + mmgPath + "（版本 " + currentVersion + "）");
+            Console.WriteLine("  建议先下载安装上游 mcp-manager-gateway 最新版源码（约几 MB，需联网），再启动服务。");
+            Console.Write("  现在下载并安装上游源码？(Y/n): ");
+            string ans = Console.ReadLine();
+            if (ans == null) ans = "y";
+            ans = ans.Trim().ToLowerInvariant();
+            if (ans != "n" && ans != "no")
+            {
+                Console.WriteLine();
+                if (!InstallUpstreamSource(false))
+                {
+                    Console.WriteLine();
+                    Console.WriteLine("  上游源码安装失败，服务未启动。请检查网络后按 [8] 重试；");
+                    Console.WriteLine("  若仍要用现有版本（" + currentVersion + "）启动，请再按 [1] 并选择 n。");
+                    return false;
+                }
+                Console.WriteLine();
+            }
+            else
+            {
+                Console.WriteLine("  已跳过上游源码安装，将使用现有版本启动（缺少源码时升级与覆盖层不可用）。");
+            }
         }
         if (!MmgOk())
         {
@@ -3084,6 +3133,23 @@ public static class MmgConsole
             Console.WriteLine("  ------------------");
         }
         catch { }
+    }
+
+    // 重启 = 停止 + 启动：完全复用 [2] StopService 与 [1] StartService 的同两条路径
+    // （包括启动前的上游源码检测提示、守护进程拉起、重试与健康检查），不另写一套启动逻辑。
+    static bool RestartService()
+    {
+        DiagSep("重启服务");
+        Console.WriteLine();
+        Console.WriteLine("  [重启] 先停止当前服务 ...");
+        if (!StopService())
+        {
+            Console.WriteLine("  停止未完成（端口仍被占用），重启中止。请处理占用后重试。");
+            return false;
+        }
+        Console.WriteLine();
+        Console.WriteLine("  [重启] 重新启动服务 ...");
+        return StartService();
     }
 
     static bool StopService()

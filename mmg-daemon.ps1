@@ -5,7 +5,7 @@
 param(
     [string]$DataDir,
     [string]$Port,
-    [string]$Mmg
+    [string]$MmgExe
 )
 $ErrorActionPreference = 'Stop'
 
@@ -38,16 +38,30 @@ function Write-Log {
 }
 
 # 定位 mmg.exe；MMG_DAEMON_MMG 仅供本地联调时指定替代可执行文件
-# 控制台 [1] 启动时会传 -Mmg 指定它挑好的那个（避免控制台显示 1.7.0、守护却拉起旧 venv 1.6.9）
-$mmg = Join-Path $userHome '.local\bin\mmg.exe'
-if ($Mmg -and (Test-Path -LiteralPath $Mmg)) { $mmg = $Mmg }
-if ($env:MMG_DAEMON_MMG) { $mmg = $env:MMG_DAEMON_MMG }
-if (-not (Test-Path -LiteralPath $mmg)) {
-    $resolved = Get-Command mmg -ErrorAction SilentlyContinue
-    if ($resolved) { $mmg = $resolved.Source }
+# 控制台 [1] 启动时会传 -MmgExe 指定它挑好的那个（避免控制台显示 1.7.0、守护却拉起旧版）。
+# 注意：PowerShell 变量不区分大小写，参数名不能叫 -Mmg（会与 $mmg 撞名被覆盖）。
+# 逐个候选实际跑一次 --version，跳过已失效的（例如 editable 指向的源码目录被删，只剩启动器壳）；
+# 只有 --version 能通过的那个才会被拿去 serve，避免守护陷入无限崩溃重启。
+$mmgCandidates = @()
+if ($env:MMG_DAEMON_MMG) { $mmgCandidates += $env:MMG_DAEMON_MMG }
+if ($MmgExe) { $mmgCandidates += $MmgExe }
+$mmgCandidates += (Join-Path $userHome '.local\bin\mmg.exe')
+$mmgCandidates += (Join-Path $userHome '.mcp-manager\venv\Scripts\mmg.exe')
+$resolvedCmd = Get-Command mmg -ErrorAction SilentlyContinue
+if ($resolvedCmd) { $mmgCandidates += $resolvedCmd.Source }
+
+$mmg = $null
+foreach ($cand in $mmgCandidates) {
+    if (-not $cand) { continue }
+    if (-not (Test-Path -LiteralPath $cand)) { continue }
+    try {
+        $null = & $cand --version 2>&1
+        if ($LASTEXITCODE -eq 0) { $mmg = $cand; break }
+    } catch { }
+    Write-Log ('候选 mmg 不可用（--version 失败），跳过: ' + $cand)
 }
-if (-not (Test-Path -LiteralPath $mmg)) {
-    Write-Log '找不到 mmg.exe，守护退出。修复：uv tool install --editable . --python 3.13'
+if (-not $mmg) {
+    Write-Log '找不到可用的 mmg.exe（所有候选均未通过 --version），守护退出。修复：先按控制台 [8] 下载上游源码，或 uv tool install mcp-manager-gateway --python 3.13'
     exit 1
 }
 
