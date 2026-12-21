@@ -27,7 +27,8 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.9";
+    const string ConsoleVersion = "1.0.10";
+    const string UpstreamOrigin = "https://github.com/eraycc/mcp-manager-gateway.git";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";
@@ -77,6 +78,7 @@ public static class MmgConsole
         if (mode == "stop") { return StopService() ? 0 : 1; }
         if (mode == "check") { Console.WriteLine(); ShowHeader(); PrintStatus(); Console.WriteLine(); return CheckUpdates() ? 0 : 1; }
         if (mode == "upgrade") { Console.WriteLine(); ShowHeader(); return Upgrade() ? 0 : 1; }
+        if (mode == "install-upstream") { return InstallUpstreamSource(false) ? 0 : 1; }
         if (mode == "autostart")
         {
             string arg = args.Length > 1 ? args[1].TrimStart('-', '/').ToLowerInvariant() : "";
@@ -283,6 +285,7 @@ public static class MmgConsole
             ColorLine("  [5] 自启设置（开 / 关）", MenuColor);
             ColorLine("  [6] 环境检测与准备（uv / Python 3.13 / mmg）", MenuColor);
             ColorLine("  [7] 查看诊断日志（排查问题用）", MenuColor);
+            ColorLine("  [8] 下载/安装上游 mcp-manager-gateway 源码（首次使用）", MenuColor);
             ColorLine("  [R] 刷新状态", MenuColor);
             ColorLine("  [0] 退出", MenuColor);
             Console.WriteLine();
@@ -299,8 +302,9 @@ public static class MmgConsole
             else if (input == "5") { Console.WriteLine(); AutostartMenu(); }
             else if (input == "6") { Console.WriteLine(); EnvMenu(); }
             else if (input == "7") ShowDiagLog();
+            else if (input == "8") InstallUpstreamSource(true);
             else if (input.Equals("r", StringComparison.OrdinalIgnoreCase) || input.Length == 0) continue;
-            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、6、7、R 或 0。"); Thread.Sleep(800); }
+            else { Console.WriteLine(); Console.WriteLine("  只能输入 1、2、3、4、5、6、7、8、R 或 0。"); Thread.Sleep(800); }
         }
     }
 
@@ -354,6 +358,8 @@ public static class MmgConsole
             ColorLine("   环境: 就绪（uv + Python 3.13 + mmg）", OkColor);
         else
             ColorLine("   环境: 未就绪 —— 缺 " + EnvProblemText() + "  （按 [6] 检测并一键安装）", StoppedColor);
+        if (!HasRepo()) ColorLine("   上游源码: 未安装（按 [8] 下载最新版到本目录）", WarnColor);
+        else ColorLine("   上游源码: " + projectDir, OkColor);
         if (dataDirNote != null) ColorLine("   提示: " + dataDirNote, WarnColor);
     }
 
@@ -684,6 +690,303 @@ public static class MmgConsole
         return Directory.Exists(Path.Combine(projectDir, ".git"));
     }
 
+    static bool GitAvailable()
+    {
+        return gitExe != null && File.Exists(gitExe);
+    }
+
+    static string upstreamApiBody;
+
+    static string UpstreamApiBody()
+    {
+        if (upstreamApiBody == null)
+            upstreamApiBody = HttpGetText("https://api.github.com/repos/eraycc/mcp-manager-gateway/releases/latest");
+        return upstreamApiBody;
+    }
+
+    static string LatestUpstreamVersion()
+    {
+        string body = UpstreamApiBody();
+        if (body != null)
+        {
+            Match am = Regex.Match(body, "\"tag_name\"\\s*:\\s*\"v?(\\d+\\.\\d+\\.\\d+)");
+            if (am.Success) return am.Groups[1].Value;
+        }
+
+        BuildProxyCandidates();
+        foreach (string[] cand in proxyCandidates)
+        {
+            List<string> args = new List<string>();
+            args.Add("-c"); args.Add("http.lowSpeedLimit=1000");
+            args.Add("-c"); args.Add("http.lowSpeedTime=15");
+            if (cand[1].Length == 0) { args.Add("-c"); args.Add("http.proxy="); }
+            else { args.Add("-c"); args.Add("http.proxy=" + cand[1]); }
+            args.Add("ls-remote"); args.Add("--tags"); args.Add(UpstreamOrigin);
+            int code = -1;
+            string output = Run(gitExe, args.ToArray(), null, out code, 60000);
+            if (output == null || code != 0) continue;
+            string best = null;
+            foreach (string line in output.Split('\n'))
+            {
+                if (line.IndexOf("refs/tags/", StringComparison.Ordinal) < 0) continue;
+                if (line.IndexOf("^{}", StringComparison.Ordinal) >= 0) continue;
+                Match m = Regex.Match(line, "refs/tags/v(\\d+\\.\\d+\\.\\d+)");
+                if (!m.Success) continue;
+                string v = m.Groups[1].Value;
+                if (best == null || CompareVersion(v, best) > 0) best = v;
+            }
+            if (best != null) return best;
+        }
+        return LatestFromPyPI();
+    }
+
+    // 首次使用：把上游最新版源码下载/克隆到 projectDir，之后即可按 git 标签快进升级。
+    static bool InstallUpstreamSource(bool ask)
+    {
+        if (HasRepo())
+        {
+            Console.WriteLine("  上游源码已存在: " + projectDir);
+            return true;
+        }
+        if (Directory.Exists(projectDir) && File.Exists(Path.Combine(projectDir, "pyproject.toml")))
+        {
+            Console.WriteLine("  目录已存在但不是 git 仓库，为避免覆盖请先人工备份/清空: " + projectDir);
+            Diag("ERROR", "上游源码", "目标目录已有非 git 源码，拒绝覆盖: " + projectDir);
+            return false;
+        }
+
+        Console.WriteLine("  正在查询上游最新版本 ...");
+        string latest = LatestUpstreamVersion();
+        if (latest == null)
+        {
+            Console.WriteLine("  取不到上游版本号（GitHub API / git ls-remote / PyPI 均失败）。");
+            Diag("ERROR", "上游源码", "未取到最新版本");
+            return false;
+        }
+        Console.WriteLine("  最新上游版本: v" + latest);
+        Console.WriteLine("  安装目录: " + projectDir);
+        if (ask)
+        {
+            Console.Write("  确认下载并安装该版本源码？(y/N): ");
+            string ans = (Console.ReadLine() ?? "").Trim().ToLowerInvariant();
+            if (ans != "y" && ans != "yes") { Console.WriteLine("  已取消。"); return true; }
+        }
+
+        try { Directory.CreateDirectory(projectDir); }
+        catch (Exception ex) { Console.WriteLine("  无法创建目录: " + ex.Message); Diag("ERROR", "上游源码", "建目录失败: " + ex.Message); return false; }
+
+        bool ready = false;
+        if (GitAvailable()) ready = GitCloneUpstream(latest);
+        else Console.WriteLine("  未检测到 git.exe，改走压缩包下载（后续 git 快进升级仍建议安装 Git）。");
+        if (!ready) ready = DownloadTarballUpstream(latest);
+
+        if (!ready || !File.Exists(Path.Combine(projectDir, "pyproject.toml")))
+        {
+            Console.WriteLine("  上游源码准备失败，请检查网络/目录权限后重试。");
+            Diag("ERROR", "上游源码", "源码目录缺少 pyproject.toml 或下载失败");
+            return false;
+        }
+
+        Diag("INFO", "上游源码", "源码已就绪: " + projectDir);
+        if (!ReinstallTool())
+        {
+            Console.WriteLine("  源码已下载，但服务端 editable 安装失败；可在 [6] 环境检测后重试。");
+            return false;
+        }
+        ApplyOverlay();
+        currentVersion = ReadCurrentVersion();
+        MmgOk();
+        ColorLine("  上游源码 v" + latest + " 已安装到 " + projectDir, OkColor);
+        return true;
+    }
+
+    static bool GitCloneUpstream(string latest)
+    {
+        BuildProxyCandidates();
+        foreach (string[] cand in proxyCandidates)
+        {
+            List<string> args = new List<string>();
+            args.Add("-c"); args.Add("http.lowSpeedLimit=1000");
+            args.Add("-c"); args.Add("http.lowSpeedTime=15");
+            if (cand[1].Length == 0) { args.Add("-c"); args.Add("http.proxy="); }
+            else { args.Add("-c"); args.Add("http.proxy=" + cand[1]); }
+            args.Add("clone"); args.Add("--branch"); args.Add("v" + latest); args.Add("--single-branch");
+            args.Add(UpstreamOrigin); args.Add(projectDir);
+            int code = -1;
+            string outp = Run(gitExe, args.ToArray(), null, out code, 600000);
+            if (code == 0 && Directory.Exists(Path.Combine(projectDir, ".git")))
+            {
+                Run(gitExe, new string[] { "checkout", "-B", "master", "v" + latest }, projectDir, out code, 60000);
+                Run(gitExe, new string[] { "remote", "set-head", "origin", "-a" }, projectDir, out code, 30000);
+                return true;
+            }
+            Diag("WARN", "上游源码", "git clone 尝试失败: " + Truncate(Tail(outp, 6), 300));
+            CleanEmptyProjectDir();
+        }
+        return false;
+    }
+
+    static List<string> UpstreamArchiveUrls(string latest)
+    {
+        List<string> urls = new List<string>();
+
+        // 1) GitHub Release 资产：只取源码 sdist（.tar.gz），显式排除 wheel（.whl）
+        string body = UpstreamApiBody();
+        if (body != null)
+        {
+            body = body.Replace("\\/", "/");
+            foreach (Match m in Regex.Matches(body, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.tar\\.gz)\""))
+                AddDistinctUrl(urls, m.Groups[1].Value);
+        }
+
+        // 2) 可预测的 GitHub Release sdist 文件名（包名用下划线，tag 用 vX.Y.Z）
+        AddDistinctUrl(urls, "https://github.com/eraycc/mcp-manager-gateway/releases/download/v" + latest +
+            "/mcp_manager_gateway-" + latest + ".tar.gz");
+
+        // 3) GitHub tag 源码快照（完整仓库，含 .github 等工程文件）
+        AddDistinctUrl(urls, "https://codeload.github.com/eraycc/mcp-manager-gateway/tar.gz/refs/tags/v" + latest);
+        AddDistinctUrl(urls, "https://api.github.com/repos/eraycc/mcp-manager-gateway/tarball/v" + latest);
+
+        // 4) PyPI sdist 兜底；URL 文件名后缀为 .tar.gz，不会选到 bdist_wheel
+        string pypi = HttpGetText("https://pypi.org/pypi/mcp-manager-gateway/json");
+        if (pypi != null)
+        {
+            pypi = pypi.Replace("\\/", "/");
+            foreach (Match m in Regex.Matches(pypi, "\"url\"\\s*:\\s*\"(https://files\\.pythonhosted\\.org/[^\"]+\\.tar\\.gz)\""))
+                if (m.Groups[1].Value.IndexOf("-" + latest + ".tar.gz", StringComparison.OrdinalIgnoreCase) >= 0)
+                    AddDistinctUrl(urls, m.Groups[1].Value);
+        }
+        return urls;
+    }
+
+    static void AddDistinctUrl(List<string> urls, string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return;
+        url = url.Trim();
+        foreach (string existing in urls)
+            if (existing.Equals(url, StringComparison.OrdinalIgnoreCase)) return;
+        urls.Add(url);
+    }
+
+    static bool ArchiveHasSource(string archive)
+    {
+        int code = -1;
+        string outp = Run("tar.exe", new string[] { "-tzf", archive }, null, out code, 120000);
+        if (code != 0 || outp == null) return false;
+        // sdist / GitHub tag 快照都会在顶层目录带 pyproject.toml；wheel 只有 .dist-info，不会命中
+        return Regex.IsMatch(outp, "/pyproject\\.toml$", RegexOptions.Multiline);
+    }
+
+    static string ShortUrl(string url)
+    {
+        if (url.Length <= 110) return url;
+        return url.Substring(0, 107) + "...";
+    }
+
+    static void ResetProjectDir()
+    {
+        try { if (Directory.Exists(projectDir)) Directory.Delete(projectDir, true); } catch { }
+        Directory.CreateDirectory(projectDir);
+    }
+
+    static bool DownloadTarballUpstream(string latest)
+    {
+        List<string> urls = UpstreamArchiveUrls(latest);
+        if (urls.Count == 0)
+        {
+            Console.WriteLine("  未解析到任何可用的上游源码包地址（GitHub Release / tag 快照 / PyPI sdist 均失败）。");
+            Diag("ERROR", "上游源码", "源码包地址列表为空");
+            return false;
+        }
+
+        for (int i = 0; i < urls.Count; i++)
+        {
+            string url = urls[i];
+            Console.WriteLine("  尝试源码包 (" + (i + 1) + "/" + urls.Count + "): " + ShortUrl(url));
+            string tar = Path.Combine(Path.GetTempPath(), "mmg-upstream-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tar.gz");
+            string extract = Path.Combine(Path.GetTempPath(), "mmg-upstream-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            string err;
+
+            if (!DownloadFile(url, tar, out err))
+            {
+                Console.WriteLine("  该地址下载失败: " + Truncate(err, 180));
+                Diag("WARN", "上游源码", "源码包下载失败: " + ShortUrl(url) + " — " + err);
+                continue;
+            }
+            if (!ArchiveHasSource(tar))
+            {
+                Console.WriteLine("  该压缩包内未找到 pyproject.toml，疑似 wheel 或错误资产，已跳过。");
+                Diag("WARN", "上游源码", "源码校验失败（无 pyproject.toml）: " + ShortUrl(url));
+                try { if (File.Exists(tar)) File.Delete(tar); } catch { }
+                continue;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(extract);
+                int code = -1;
+                string outp = Run("tar.exe", new string[] { "-xf", tar, "-C", extract }, null, out code, 600000);
+                if (code != 0)
+                {
+                    Console.WriteLine("  解压失败: " + Truncate(Tail(outp, 6), 300));
+                    Diag("WARN", "上游源码", "tar 解压失败: " + ShortUrl(url) + " — " + Tail(outp, 12));
+                    continue;
+                }
+
+                ResetProjectDir();
+                string[] dirs = Directory.GetDirectories(extract);
+                string srcDir = dirs.Length == 1 ? dirs[0] : extract;
+                foreach (string entry in Directory.GetFileSystemEntries(srcDir))
+                {
+                    string dest = Path.Combine(projectDir, Path.GetFileName(entry));
+                    if (Directory.Exists(entry)) Directory.Move(entry, dest);
+                    else File.Move(entry, dest);
+                }
+
+                if (GitAvailable())
+                {
+                    Run(gitExe, new string[] { "init" }, projectDir, out code, 60000);
+                    Run(gitExe, new string[] { "remote", "add", "origin", UpstreamOrigin }, projectDir, out code, 30000);
+                    Run(gitExe, new string[] { "fetch", "--tags", "--prune", "origin" }, projectDir, out code, 180000);
+                    Run(gitExe, new string[] { "fetch", "origin", "master" }, projectDir, out code, 180000);
+                    Run(gitExe, new string[] { "checkout", "-B", "master", "v" + latest }, projectDir, out code, 60000);
+                }
+
+                if (File.Exists(Path.Combine(projectDir, "pyproject.toml")))
+                {
+                    Diag("INFO", "上游源码", "源码包已就绪: " + ShortUrl(url));
+                    return true;
+                }
+                Console.WriteLine("  解压迁移后仍缺少 pyproject.toml，继续下一个地址。");
+                CleanEmptyProjectDir();
+            }
+            catch (Exception ex)
+            {
+                Diag("WARN", "上游源码", "解压/迁移失败: " + ShortUrl(url) + " — " + ex.Message);
+                Console.WriteLine("  解压/迁移失败: " + ex.Message);
+                CleanEmptyProjectDir();
+            }
+            finally
+            {
+                try { if (Directory.Exists(extract)) Directory.Delete(extract, true); } catch { }
+                try { if (File.Exists(tar)) File.Delete(tar); } catch { }
+            }
+        }
+        Console.WriteLine("  所有源码包地址均失败。");
+        Diag("ERROR", "上游源码", "候选源码包全部失败");
+        return false;
+    }
+    static void CleanEmptyProjectDir()
+    {
+        try
+        {
+            if (!Directory.Exists(projectDir)) return;
+            if (Directory.GetFileSystemEntries(projectDir).Length > 0) return;
+            Directory.Delete(projectDir, false);
+        }
+        catch { }
+    }
+
     static bool IsRealFile(string p)
     {
         return !string.IsNullOrEmpty(p) && File.Exists(p);
@@ -807,6 +1110,7 @@ public static class MmgConsole
         Console.WriteLine("   安装模式: " + (HasRepo() ? "源码仓库（升级走 git 标签）" : "绿色版（升级走 PyPI）"));
         Console.WriteLine("   程序目录: " + consoleDir);
         if (HasRepo()) Console.WriteLine("   仓库目录: " + projectDir);
+        else Console.WriteLine("   上游源码: 未安装；按 [8] 下载最新版源码（下载后可走 git 标签快进升级）");
         if (MmgOk()) Console.WriteLine("   实际使用: " + mmgPath);
     }
 
@@ -1066,6 +1370,7 @@ public static class MmgConsole
             PrintEnvManualSteps();
             return false;
         }
+        if (!HasRepo()) { Console.WriteLine(); InstallUpstreamSource(true); }
         Diag("INFO", "准备", "网关安装成功: " + mmgPath);
 
         EnvProblems(true);
