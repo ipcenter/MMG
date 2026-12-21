@@ -28,7 +28,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.11";
+    const string ConsoleVersion = "1.0.12";
     const string UpstreamOrigin = "https://github.com/eraycc/mcp-manager-gateway.git";
     static string host = "127.0.0.1";
     static string port = "8765";
@@ -146,7 +146,9 @@ public static class MmgConsole
             protectedDirNote = "当前位于 Program Files 受保护目录，安装/写数据可能被拒；建议解压到 D:\\MMG-Console 或桌面后再运行。";
         // 启动时就把 mmg 找全：ReadCurrentVersion() 早于任何菜单，
         // 只认 ~\.local\bin 与 PATH 会把 venv 安装方式显示成"版本 (未知)"。
-        if (!File.Exists(mmgPath)) MmgOk();
+        // 不能写成 if (!File.Exists(mmgPath))：升级后 ~\.local\bin\mmg.exe 才出现/更新，
+        // 只判断"文件在不在"会一直抱着旧的 venv 1.6.9 路径不放（v1.0.11 的版本显示 bug）。
+        MmgOk();
         currentVersion = ReadCurrentVersion();
     }
 
@@ -226,15 +228,29 @@ public static class MmgConsole
         return null;
     }
 
+    static Dictionary<string, string> mmgVersionCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    // 某个 mmg.exe 报告的版本号（带进程内缓存，重装后由 ReinstallTool 清空）
+    static string ProbeMmgVersion(string exe)
+    {
+        if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return null;
+        string cached;
+        if (mmgVersionCache.TryGetValue(exe, out cached)) return cached;
+        int code = -1;
+        string outp = Run(exe, new string[] { "--version" }, null, out code, 20000);
+        if (code == 0 && outp != null)
+        {
+            Match m = Regex.Match(outp, @"(\d+\.\d+\.\d+)");
+            if (m.Success) { mmgVersionCache[exe] = m.Groups[1].Value; return m.Groups[1].Value; }
+        }
+        return null;
+    }
+
     static string ReadCurrentVersion()
     {
-        int code = -1;
-        string fromCli = Run(mmgPath, new string[] { "--version" }, null, out code, 20000);
-        if (fromCli != null && code == 0)
-        {
-            Match m = Regex.Match(fromCli, @"(\d+\.\d+\.\d+)");
-            if (m.Success) return m.Groups[1].Value;
-        }
+        MmgOk();
+        string probed = ProbeMmgVersion(mmgPath);
+        if (probed != null) return probed;
         try
         {
             string pyproject = Path.Combine(projectDir, "pyproject.toml");
@@ -1160,18 +1176,45 @@ public static class MmgConsole
         return null;
     }
 
+    static string UvBinMmgPath()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local\\bin\\mmg.exe");
+    }
+
+    // 每次调用都重新挑选，而不是"有旧路径就直接用"：
+    // 升级时 uv tool install --editable 会把新版装到 ~\.local\bin\mmg.exe，
+    // 而机器上若残留旧的 venv 安装（~\.mcp-manager\venv\Scripts\mmg.exe，例如 1.6.9），
+    // 之前固定在旧路径上就会一直显示旧版本、甚至直接拉起旧版服务。
+    // 两处都有时各跑一次 --version 取高版本（结果缓存，venv 与 uv 目录版本相同时优先 uv 目录）。
     static bool MmgOk()
     {
-        if (IsRealFile(mmgPath)) return true;
-        string[] cands = new string[]
+        List<string> cands = new List<string>();
+        string uvBin = UvBinMmgPath();
+        if (File.Exists(uvBin)) cands.Add(uvBin);
+        string venv = VenvMmgPath();
+        if (File.Exists(venv) && !cands.Contains(venv)) cands.Add(venv);
+        if (cands.Count == 0)
         {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local\\bin\\mmg.exe"),
-            VenvMmgPath()
-        };
-        foreach (string c in cands) if (File.Exists(c)) { mmgPath = c; return true; }
-        string alt = SearchPath("mmg.exe");
-        if (alt != null) { mmgPath = alt; return true; }
-        return false;
+            string alt = SearchPath("mmg.exe");
+            if (alt != null) { mmgPath = alt; return true; }
+            return false;
+        }
+        string best = cands[0];
+        if (cands.Count > 1)
+        {
+            string bestVer = ProbeMmgVersion(best);
+            for (int i = 1; i < cands.Count; i++)
+            {
+                string v = ProbeMmgVersion(cands[i]);
+                if (v != null && (bestVer == null || CompareVersion(v, bestVer) > 0))
+                {
+                    best = cands[i];
+                    bestVer = v;
+                }
+            }
+        }
+        mmgPath = best;
+        return true;
     }
 
     // 缓存 30 秒，避免每次刷新菜单都去问 uv（启动一次子进程约 100ms）
@@ -1617,6 +1660,8 @@ public static class MmgConsole
             return false;
         }
         if (!HasRepo()) { Console.WriteLine(); InstallUpstreamSource(true); }
+        mmgVersionCache.Clear();
+        MmgOk();
         Diag("INFO", "准备", "网关安装成功: " + mmgPath);
 
         EnvProblems(true);
@@ -2547,6 +2592,19 @@ public static class MmgConsole
     // version 为 null 表示按当前位置重装（源码版=editable 当前目录，绿色版=PyPI 最新）
     static bool ReinstallTool(string version)
     {
+        bool ok = ReinstallToolCore(version);
+        if (ok)
+        {
+            // 重装后 mmg.exe 可能落到了另一处（venv ↔ ~\.local\bin），版本缓存也需作废
+            mmgVersionCache.Clear();
+            MmgOk();
+            currentVersion = ReadCurrentVersion();
+        }
+        return ok;
+    }
+
+    static bool ReinstallToolCore(string version)
+    {
         if (Environment.GetEnvironmentVariable("MMG_SKIP_REINSTALL") == "1")
         {
             Console.WriteLine("  [跳过服务端重装：检测到 MMG_SKIP_REINSTALL=1，仅验证源码落盘]");
@@ -2715,7 +2773,8 @@ public static class MmgConsole
             // 绿色版没有 .env，光靠脚本默认值会把数据目录落到 ~\.mcp-manager；
             // 这里把控制台算出来的生效配置直接传进去，两边看的是同一份数据。
             string cmdline = "\"" + ps + "\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
-                             script + "\" -DataDir \"" + dataDir + "\" -Port " + port;
+                             script + "\" -DataDir \"" + dataDir + "\" -Port " + port +
+                             " -Mmg \"" + mmgPath + "\"";
             DiagSep("通过守护进程启动服务");
             Diag("INFO", "启动", "守护命令行: " + cmdline);
             int daemonPid = 0;

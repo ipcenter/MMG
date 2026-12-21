@@ -1,10 +1,10 @@
-# MMG 控制台 · MCP Manager Gateway Console
+﻿# MMG 控制台 · MCP Manager Gateway Console
 
 Windows 桌面运维控制台，用来管理本机的 **MCP Manager Gateway（简称 MMG）** 服务：启停、守护、开机自启、环境自检与一键准备、首次下载上游源码、检查更新与升级、日志诊断。
 
 控制台使用 C# 编写、系统自带 `csc.exe` 编译，单 exe 免安装，不写系统目录（唯一注册表痕迹是主动开启自启时写入的 `HKCU\...\Run\mmg-gateway`）。
 
-当前版本：**控制台 v1.0.11**。绿色包只发布控制台本体；上游 `mcp-manager-gateway` 源码由控制台在首次使用时下载到本地目录，之后按 git 标签快进升级，两者版本独立演进。
+当前版本：**控制台 v1.0.12**。绿色包只发布控制台本体；上游 `mcp-manager-gateway` 源码由控制台在首次使用时下载到本地目录，之后按 git 标签快进升级，两者版本独立演进。
 
 ---
 
@@ -60,7 +60,7 @@ mmg-console\
 
 ```text
 ==================================================
-   MCP Manager Gateway 控制台  v1.0.11  绿色版
+   MCP Manager Gateway 控制台  v1.0.12  绿色版
    地址: http://127.0.0.1:8765
    数据: ...\mmg-console\mcp-manager-gateway\data
 ==================================================
@@ -124,7 +124,7 @@ mmg-console\
 | `MMG控制台.exe check` | 检查新版本 |
 | `MMG控制台.exe upgrade` | 升级到最新版本 |
 | `MMG控制台.exe install-upstream` | 下载/安装上游最新版源码（非交互） |
-| `MMG控制台.exe version` | 打印控制台版本号（如 `1.0.11`） |
+| `MMG控制台.exe version` | 打印控制台版本号（如 `1.0.12`） |
 | `MMG控制台.exe netcheck` | 网络出口连通性诊断（直连 / 代理 / curl 代发） |
 | `MMG控制台.exe log` | 查看当天诊断日志 |
 | `MMG控制台.exe autostart on\|off` | 开启 / 关闭登录自启 |
@@ -209,6 +209,7 @@ mmg-console\
 - **状态黄色「端口通但 /healthz 未通过」**：端口被其他进程占用，或 mmg 正在启动/异常；按 `[7]` 看日志、查 `mmg-serve.err.log`。
 - **自启显示已开启但登录没反应**：任务管理器/安全软件禁用了启动项；按 `[5]` 重新开启会清掉 `StartupApproved` 禁用标记。若仍被拦截，把程序加入安全软件信任。
 - **按 `[8]` 下载源码失败**：先跑 `netcheck` 看网络出口；GitHub 直连受限时可走本机代理。压缩包兜底路线不依赖 Git，但建议补装 Git 以便后续快进升级。
+- **升级后版本仍显示旧号（如已升 1.7.0 仍显示 1.6.9）**：机器上同时存在旧的 venv 安装（%USERPROFILE%\\.mcp-manager\\venv）与 uv 工具安装（%USERPROFILE%\\.local\\bin\\mmg.exe）。v1.0.12 起控制台自动比较两处版本并取较新者，同时把选中的 mmg 路径通过 -Mmg 传给守护脚本，重启控制台即可显示正确版本。
 - **升级提示快进失败**：检查 `mcp-manager-gateway\` 是否有人工改动（`git -C ... status`）；覆盖层的 `M index.html` + 4 个图标是正常的，会被自动撤回。也可手动在仓库执行 `git reset --hard origin/master` 后重试（先备份 `data`）。
 - **启动失败提示 `DLL load failed` 或文件被占用**：多为杀毒软件实时扫描造成瞬时独占；把 `mmg-console\` 与 `%APPDATA%\uv\tools` 加入白名单后重试。
 - **favicon 不显示**：先确认首页包含 `favicon-32x32.png`，并执行过控制台启动/源码下载/升级以套用覆盖层；Firefox/Zen 对仅 ICO 或 `sizes="any"` 不识别，覆盖层已显式提供 16/32 PNG。

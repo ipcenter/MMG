@@ -1,4 +1,4 @@
-# MMG 控制台 v1.0.11 绿色版
+# MMG 控制台 v1.0.12 绿色版
 
 免安装、删除即卸载。解压后得到一个 `mmg-console\` 目录，双击里面的 `MMG控制台.exe` 就能用。这个包**只包含控制台本体**；上游 `mcp-manager-gateway` 源码在首次使用时由控制台下载到 `mmg-console\mcp-manager-gateway\`，之后可按 git 标签快进升级。
 
@@ -9,7 +9,7 @@
 ## 目录结构
 
 ```text
-MMG控制台-v1.0.11-绿色版.zip 解压后只有一个根目录：
+MMG控制台-v1.0.12-绿色版.zip 解压后只有一个根目录：
   mmg-console\
     MMG控制台.exe          主程序，双击运行
     MMG守护.exe            登录自启用的无窗口启动器（GUI 子系统，不建控制台）
@@ -110,4 +110,4 @@ MMG控制台.exe /log          查看全链路诊断日志
 
 ## 版本
 
-控制台 `v1.0.11`；上游服务端不在包内，首次按 `[8]` 时拉取当时的最新 tag。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。
+控制台 `v1.0.12`；上游服务端不在包内，首次按 `[8]` 时拉取当时的最新 tag。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。

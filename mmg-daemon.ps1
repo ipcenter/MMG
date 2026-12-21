@@ -4,7 +4,8 @@
 # 可选参数：控制台 [1] 启动服务时传入生效配置；登录自启时不传，走 .env / 默认值。
 param(
     [string]$DataDir,
-    [string]$Port
+    [string]$Port,
+    [string]$Mmg
 )
 $ErrorActionPreference = 'Stop'
 
@@ -37,7 +38,9 @@ function Write-Log {
 }
 
 # 定位 mmg.exe；MMG_DAEMON_MMG 仅供本地联调时指定替代可执行文件
+# 控制台 [1] 启动时会传 -Mmg 指定它挑好的那个（避免控制台显示 1.7.0、守护却拉起旧 venv 1.6.9）
 $mmg = Join-Path $userHome '.local\bin\mmg.exe'
+if ($Mmg -and (Test-Path -LiteralPath $Mmg)) { $mmg = $Mmg }
 if ($env:MMG_DAEMON_MMG) { $mmg = $env:MMG_DAEMON_MMG }
 if (-not (Test-Path -LiteralPath $mmg)) {
     $resolved = Get-Command mmg -ErrorAction SilentlyContinue
