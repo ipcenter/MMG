@@ -9,3 +9,7 @@
 *.exe
 release/*.zip
 __pycache__/
+# 内嵌的上游仓库（独立 git 仓库，由升级流程管理）
+/mcp-manager-gateway/
+# 升级前数据备份
+/_backups/

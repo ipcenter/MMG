@@ -1,4 +1,4 @@
-﻿> **v1.0.7 目录结构（已与上游仓库解耦）**：控制台整套资源独立在 `E:\XY项目代码库\mmg-console`；上游 MMG 仓库位置写在同目录 `mmg-console.ini` 的 `REPO_DIR=` 一行。根目录放 `MMG控制台.exe` / `MMG守护.exe` / `mmg-daemon.ps1` / `.env` / `overlay\`（favicon 覆盖层）；源码与构建脚本在 `src\`。下文凡提到 `deploy\windows` 的旧路径均对应现在的 `src\` 或根目录。
+﻿> **v1.0.9 目录结构（功能解耦、目录合一）**：根目录 `E:\XY项目代码库\mmg-console` 同时放控制台与上游仓库子目录 `mcp-manager-gateway\`；`mmg-console.ini` 的 `REPO_DIR=mcp-manager-gateway` 指向上游仓库（支持相对路径）。控制台文件在根目录，源码与构建脚本在 `src\`。
 # mmg serve Windows 交互式管理脚本
 
 **交互式主菜单**统一管理 `mmg serve`：配置、常驻服务、临时启动。配置存 `.env`（脚本同级目录），通用（`$env:USERPROFILE`，无硬编码用户名），无日志。
@@ -24,7 +24,7 @@
 
 双击仓库根目录的 `MMG控制台.exe` 即用：单文件、免安装、不写系统目录，删掉就是卸载（唯一的注册表痕迹是 `[5] 自启设置` 主动写入的 HKCU Run 项）。
 
-```
+``
 ==================================================
    MCP Manager Gateway 控制台  v1.0.0  绿色版
    地址: http://127.0.0.1:8765
@@ -41,7 +41,7 @@
   [5] 自启设置（开 / 关）
   [R] 刷新状态
   [0] 退出
-```
+``
 
 - **[3] 检查新版本**：命中新版本后先打印更新说明（GitHub Release 正文 → 附注标签 → 提交列表三级回退），再询问是否立即升级，答 y 不再二次确认。
 - **[4] 升级到最新版本**：停服 → 备份 `data` → 快进标签 → `uv tool install --force` → 拉起；失败自动回滚代码**并把 data 还原回备份**（含清理 sqlite 的 `-wal`/`-shm`）。
@@ -54,13 +54,13 @@
 
 ## 启动管理脚本
 
-```powershell
+``powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "<repo>\deploy\windows\manage.ps1"
-```
+``
 
 主菜单（中文）：
 
-```
+``
 ========================================
   mmg serve 管理器
 ========================================
@@ -69,31 +69,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<repo>\deploy\windows\manag
   [2] 服务管理
   [3] 直接启动
   [0] 退出
-```
+``
 
 ## 1. 配置与管理
 
 子菜单：
 
-```
+``
   [1] 查看当前配置
   [2] 编辑 .env（记事本）
   [0] 返回
-```
+``
 
 - **[1] 查看当前配置**：显示 `.env` 当前内容。
 - **[2] 编辑 .env（记事本）**：用 notepad 打开 `.env`，保存并关闭后回车重新显示。
 
 `.env` 格式（KEY=VALUE，`#` 注释，无默认值的项默认注释）：
 
-```
+``
 HOST=127.0.0.1
 PORT=8765
 PUBLIC_URL=http://127.0.0.1:8765
 # DATA_DIR=./mcp-manager/
 # DATABASE_URL=mysql://user:password@localhost:3306/mcp_manager?charset=utf8mb4
 # COOKIE_SECURE=false
-```
+``
 
 | 键 | 默认值 | 说明 |
 |---|---|---|
@@ -112,7 +112,7 @@ PUBLIC_URL=http://127.0.0.1:8765
 
 子菜单：
 
-```
+``
   [1] 安装为常驻服务
   [2] 启动服务
   [3] 停止服务
@@ -120,7 +120,7 @@ PUBLIC_URL=http://127.0.0.1:8765
   [5] 卸载服务
   [6] 查看服务状态
   [0] 返回
-```
+``
 
 - **安装**：写 HKCU Run 键（`mmg-gateway`），登录时自动启动守护（无管理员权限要求；HKCU 是当前用户，mmg 需要读 `~/.mcp-manager` 凭据）。安装后可选立即启动。
 - **卸载**：停 mmg + 删 HKCU Run 键。
@@ -130,13 +130,13 @@ PUBLIC_URL=http://127.0.0.1:8765
 
 ### 状态显示示例
 
-```
+``
 --- 服务状态（端口 8765）---
   mmg: 运行中 (PID 12345)
   守护: 运行中 (PID 67890)
   端口 8765 : 监听中
   自启 (HKCU Run): 已安装
-```
+``
 
 > 端口号动态读 `.env` 的 `PORT`，不写死 8765。改 `.env` 端口后重启服务，状态显示自动跟随。
 
@@ -144,12 +144,12 @@ PUBLIC_URL=http://127.0.0.1:8765
 
 子菜单：
 
-```
+``
   [1] 启动程序（临时后台）
   [2] 停止程序
   [3] 查询程序状态
   [0] 返回
-```
+``
 
 - **启动**：临时后台拉守护脚本（Hidden 窗口），**重启电脑后不会自动恢复**（区别于「服务」）。
 - **停止**：杀守护进程 + mmg 子进程。
@@ -157,11 +157,11 @@ PUBLIC_URL=http://127.0.0.1:8765
 
 ### 状态显示示例
 
-```
+``
 --- 直接启动状态（端口 8765）---
   mmg: 运行中 (PID 12345)
   端口 8765 : 监听中
-```
+``
 
 ## 两种启动方式的区别
 
@@ -175,11 +175,11 @@ PUBLIC_URL=http://127.0.0.1:8765
 
 ## 验证
 
-```powershell
+``powershell
 Get-Process -Name mmg -ErrorAction SilentlyContinue | Select-Object Id,StartTime
 # 端口用 .env 的 PORT（默认 8765）
 Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue
-```
+``
 
 端口在监听即成功。
 

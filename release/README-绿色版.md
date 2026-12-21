@@ -1,6 +1,6 @@
-﻿# MMG 控制台 v1.0.8 绿色版
+﻿# MMG 控制台 v1.0.9 绿色版
 
-免安装、删除即卸载。解压后双击 `mmg-console\MMG控制台.exe` 就能用。压缩包同时带上我们的控制台和上游 MCP Manager Gateway 最新版，两个目录互相独立。
+免安装、删除即卸载。解压后得到一个 `mmg-console\` 目录，双击里面的 `MMG控制台.exe` 就能用。控制台和上游 MCP Manager Gateway 最新版放在同一个根目录下（`mcp-manager-gateway\` 子目录），但各自是独立 git 仓库，功能保持解耦。
 
 ## 这是什么
 
@@ -9,20 +9,21 @@
 ## 目录结构
 
 ```
-MMG控制台-v1.0.8-绿色版.zip 解压后：
-  mmg-console\             我们的控制台（独立目录，可单独升级/重打）
+MMG控制台-v1.0.9-绿色版.zip 解压后只有一个根目录：
+  mmg-console\             根目录（控制台 + 上游项目统一在这里，方便管理）
     MMG控制台.exe          主程序，双击运行
     MMG守护.exe            登录自启用的无窗口启动器（GUI 子系统，不建控制台）
     mmg-daemon.ps1         守护脚本（异常退出自动重启）
-    mmg-console.ini        指向 ..\mcp-manager-gateway（上游仓库位置）
+    mmg-console.ini        指向 mcp-manager-gateway（上游仓库相对路径）
     .env.example           配置示例（复制成 .env 后修改）
     overlay\               favicon 覆盖层（启动/升级后自动套用）
     README.md              控制台说明
-  mcp-manager-gateway\     上游 MCP Manager Gateway 最新版源码（纯净，带 .git，origin 指向 eraycc 上游）
-  README-绿色版.md         本说明
+    README-绿色版.md       本说明
+    mcp-manager-gateway\   上游 MCP Manager Gateway 最新版源码（独立 git 仓库，纯净，origin 指向 eraycc 上游）
+      data\                运行时数据（首次启动生成）
 ```
 
-升级时控制台只动 `mcp-manager-gateway\`：先撤回 favicon 覆盖层 → `git fetch --tags` → `git merge --ff-only v<新版本>` → 重新 `uv tool install --editable` 该目录 → 重新套用 favicon 覆盖层。升级需要本机装有 Git（控制台会自动在常见路径和 PATH 里找 `git.exe`）。
+升级时控制台只动 `mmg-console\mcp-manager-gateway\`：先撤回 favicon 覆盖层 → `git fetch --tags` → `git merge --ff-only v<新版本>` → 重新 `uv tool install --editable` 该目录 → 重新套用 favicon 覆盖层。升级需要本机装有 Git（控制台会自动在常见路径和 PATH 里找 `git.exe`）。
 
 ## 运行前提（控制台会自己检查）
 
@@ -35,7 +36,7 @@ MMG控制台-v1.0.8-绿色版.zip 解压后：
 
 1. 下载 uv 官方压缩包并解压到 `%USERPROFILE%\.local\bin`（不走 `install.ps1`，避免精简系统里 PowerShell Security 模块加载失败）；
 2. `uv python install 3.13`（uv 自管解释器，不污染系统 Python）；
-3. 安装网关本体：带 `mcp-manager-gateway\` 源码目录时 `uv tool install --editable mcp-manager-gateway --python 3.13`（装包内这份上游源码）；没有源码目录时从 PyPI 装 `mcp-manager-gateway`。
+3. 安装网关本体：带 `mcp-manager-gateway\` 源码子目录时 `uv tool install --editable mcp-manager-gateway --python 3.13`（装包内这份上游源码）；没有源码目录时从 PyPI 装 `mcp-manager-gateway`。
 
 任何一步失败都会打印可复制的命令，照着在 PowerShell 里跑即可。国内网络装包慢可加 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`。
 
@@ -95,7 +96,7 @@ MMG控制台.exe /log          查看全链路诊断日志
 1. **自启显示"已开启"，登录后却一动不动**：以前只查 `HKCU\...\Run` 有没有那条值。可任务管理器/360 的"禁用启动项"并不删这条值，而是在 `...\Explorer\StartupApproved\Run` 里把首字节写成 `03`，系统登录时会跳过它。现在两层都查——被禁用时红字显示「已注册但被系统/安全软件禁用，登录不会启动」并附禁用时间；按 `[5]` 重新开启会顺手把禁用标记清成启用。
 2. **关掉控制台窗口，服务跟着死**：以前 `[1]` 是在控制台里直接拉起 mmg，子进程挂在同一个控制台窗口上，点 X 关窗时 Windows 把整棵进程树一起收掉（历史现场：`IOException: 管道的另一端上无任何进程` 后服务消失）。现在 `[1]` 改为经 `mmg-daemon.ps1` 分离启动（WMI 创建，父进程是 `WmiPrvSE.exe`，不继承控制台），关窗口服务照跑，白得崩溃自动重启。守护脚本新增 `-DataDir` / `-Port` 参数，绿色版没有 `.env` 也能对着控制台显示的那份数据启动。
 
-v1.0.8 起绿色包自带纯净的 `mcp-manager-gateway\.git` 源码目录，升级改走 git 标签快进（和源码仓库模式一样：`fetch --tags` + `merge --ff-only` + editable 重装）；只有目录里确实没有 `.git` 时才退回 PyPI 覆盖安装。
+v1.0.8 起绿色包自带纯净的 `mcp-manager-gateway\.git` 源码子目录（v1.0.9 起统一收进 `mmg-console\` 根目录），升级改走 git 标签快进（和源码仓库模式一样：`fetch --tags` + `merge --ff-only` + editable 重装）；只有目录里确实没有 `.git` 时才退回 PyPI 覆盖安装。
 
 ## v1.0.6 修掉的坑：登录弹一个空白 PowerShell 窗口
 
@@ -112,7 +113,7 @@ v1.0.8 起绿色包自带纯净的 `mcp-manager-gateway\.git` 源码目录，升
 
 ## 配置
 
-不建 `.env` 也能跑：默认 `127.0.0.1:8765`，数据落在 `<项目目录>\data`（即 `mcp-manager-gateway\data`）；`.env` 放在控制台目录 `mmg-console\` 下。
+不建 `.env` 也能跑：默认 `127.0.0.1:8765`，数据落在 `<项目目录>\data`（即 `mmg-console\mcp-manager-gateway\data`）；`.env` 放在控制台根目录 `mmg-console\` 下。
 
 要改端口或数据目录，把 `.env.example` 复制成 `.env` 再改。**该文件必须保存为 UTF-8 with BOM**，否则中文路径会报 `OSError: [WinError 123]`。
 
@@ -166,4 +167,4 @@ MMG 控制台诊断日志  v1.0.4  机器 XY-S  用户 Administrator
 
 ## 版本
 
-控制台 `v1.0.8`，随机附带的上游服务端为打包时的最新 tag（当前 `v1.7.0`）。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。
+控制台 `v1.0.9`，随机附带的上游服务端为打包时的最新 tag（当前 `v1.7.0`）。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。

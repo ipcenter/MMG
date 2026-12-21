@@ -27,7 +27,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.8";
+    const string ConsoleVersion = "1.0.9";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";

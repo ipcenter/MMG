@@ -1,9 +1,9 @@
-# package-portable.ps1 - 打绿色版 zip（免安装包）
-# 用法：powershell -ExecutionPolicy Bypass -File src\package-portable.ps1 [-Version 1.0.8]
-# 绿色版布局（两个独立目录）：
-#   mmg-console\            我们的控制台（exe + 守护 + 覆盖层 + mmg-console.ini）
-#   mcp-manager-gateway\    上游项目最新版（纯净源码 + .git，origin 指向 eraycc 上游）
-# 解压后运行 mmg-console\MMG控制台.exe；升级时控制台对 mcp-manager-gateway 做 git fetch + merge --ff-only
+﻿# package-portable.ps1 - 打绿色版 zip（免安装包）
+# 用法：powershell -ExecutionPolicy Bypass -File src\package-portable.ps1 [-Version 1.0.9]
+# 绿色版布局（统一放在一个 mmg-console\ 根目录下，功能仍解耦）：
+#   mmg-console\                  我们的控制台（exe + 守护 + 覆盖层 + mmg-console.ini + README）
+#   mmg-console\mcp-manager-gateway\  上游项目最新版（独立 git 仓库，纯净源码，origin 指向 eraycc 上游）
+# 解压后运行 mmg-console\MMG控制台.exe；升级时控制台对 mmg-console\mcp-manager-gateway 做 git fetch + merge --ff-only
 param([string]$Version)
 
 $ErrorActionPreference = 'Stop'
@@ -17,8 +17,8 @@ if (-not $Version) {
 }
 Write-Host "打包版本: $Version"
 
-# 上游仓库路径：优先读 mmg-console.ini 的 REPO_DIR（支持相对路径），默认同级 mcp-manager-gateway
-$repoDir = Join-Path (Split-Path $project -Parent) 'mcp-manager-gateway'
+# 上游仓库路径：优先读 mmg-console.ini 的 REPO_DIR（支持相对路径），默认 mmg-console 内的 mcp-manager-gateway
+$repoDir = Join-Path $project 'mcp-manager-gateway'
 $ini = Join-Path $project 'mmg-console.ini'
 if (Test-Path -LiteralPath $ini) {
     foreach ($raw in (Get-Content -LiteralPath $ini -Encoding UTF8)) {
@@ -45,7 +45,7 @@ if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force 
 
 $stage = Join-Path ([System.IO.Path]::GetTempPath()) ("mmgportable-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 $consoleStage = Join-Path $stage 'mmg-console'
-$repoStage = Join-Path $stage 'mcp-manager-gateway'
+$repoStage = Join-Path $consoleStage 'mcp-manager-gateway'
 New-Item -ItemType Directory -Path $consoleStage | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $consoleStage 'overlay') | Out-Null
 New-Item -ItemType Directory -Path $repoStage | Out-Null
@@ -63,9 +63,9 @@ try {
     }
     $readme = Join-Path $releaseDir 'README-绿色版.md'
     if (Test-Path -LiteralPath $readme) {
-        Copy-Item -LiteralPath $readme -Destination (Join-Path $stage 'README-绿色版.md') -Force
+        Copy-Item -LiteralPath $readme -Destination (Join-Path $consoleStage 'README-绿色版.md') -Force
     }
-    [IO.File]::WriteAllText((Join-Path $consoleStage 'mmg-console.ini'), "REPO_DIR=..\mcp-manager-gateway`r`n", (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $consoleStage 'mmg-console.ini'), "REPO_DIR=mcp-manager-gateway`r`n", (New-Object Text.UTF8Encoding($false)))
 
     # overlay：favicon 覆盖层（升级后自动套用）
     $overlayDir = Join-Path $project 'overlay'
