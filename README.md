@@ -1,10 +1,10 @@
-﻿# MMG 控制台 · MCP Manager Gateway Console
+# MMG 控制台 · MCP Manager Gateway Console
 
 Windows 桌面运维控制台，用来管理本机的 **MCP Manager Gateway（简称 MMG）** 服务：启停、守护、开机自启、环境自检与一键准备、首次下载上游源码、检查更新与升级、日志诊断。
 
 控制台使用 C# 编写、系统自带 `csc.exe` 编译，单 exe 免安装，不写系统目录（唯一注册表痕迹是主动开启自启时写入的 `HKCU\...\Run\mmg-gateway`）。
 
-当前版本：**控制台 v1.0.10**。绿色包只发布控制台本体；上游 `mcp-manager-gateway` 源码由控制台在首次使用时下载到本地目录，之后按 git 标签快进升级，两者版本独立演进。
+当前版本：**控制台 v1.0.11**。绿色包只发布控制台本体；上游 `mcp-manager-gateway` 源码由控制台在首次使用时下载到本地目录，之后按 git 标签快进升级，两者版本独立演进。
 
 ---
 
@@ -60,7 +60,7 @@ mmg-console\
 
 ```text
 ==================================================
-   MCP Manager Gateway 控制台  v1.0.10  绿色版
+   MCP Manager Gateway 控制台  v1.0.11  绿色版
    地址: http://127.0.0.1:8765
    数据: ...\mmg-console\mcp-manager-gateway\data
 ==================================================
@@ -110,7 +110,7 @@ mmg-console\
 - **[5] 自启设置**：子菜单 `[1] 开启自启 / [2] 关闭自启 / [0] 返回`。开启时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\mmg-gateway`，值为 `"<根目录>\MMG守护.exe"`，并清除 `StartupApproved` 里的禁用标记；关闭时删除 Run 值与禁用标记。已注册但被任务管理器/360 禁用时，状态区会红字提示并可用 `[5]` 一键恢复。
 - **[6] 环境检测与准备**：显示 uv / Python 3.13 / mmg 的实际路径与结论；缺件时给出可复制的命令行，可确认由控制台自动完成：下载 uv → `uv python install 3.13` → 安装网关本体。uv 被安全软件拦截（`10013` / `tunnel error`）时自动降级为系统 Python 3.13 建独立 venv 再 `pip install`。环境准备结束后，若还没有本地上游源码，会接着提示下载源码。
 - **[7] 查看诊断日志**：显示当天控制台全链路诊断日志（也可直接打开 `data\logs\console\console-YYYYMMDD.log`）。
-- **[8] 下载/安装上游源码**：先探测最新上游版本，优先用 Git 克隆到 `mmg-console\mcp-manager-gateway\`；克隆不可用时下载 GitHub 压缩包并迁移到同目录。源码就绪后自动执行 editable 重装、套用 favicon 覆盖层。目标目录已有非 git 源码时拒绝覆盖，避免误删用户数据。
+- **[8] 下载/安装上游源码**：先探测最新上游版本，优先用 Git 克隆到临时目录再迁入 `mmg-console\mcp-manager-gateway\`（不要求目标目录为空，`data\` 会保留）；克隆不可用时按候选链下载 GitHub 源码压缩包（`.NET` 流式下载会显示进度条：字节数/总量/速度；外部 curl/PowerShell 代发会提示切换），下载失败立即打印具体原因和可执行的处理建议（10013 被拦截、代理/网络不通、404 资产未发布、目录写入被拒等），全部候选失败时汇总排查步骤。源码就绪后自动执行 editable 重装、套用 favicon 覆盖层；控制台位于 `Program Files` 等受保护目录时状态区会提前黄字提醒。
 - **[R] 刷新状态**；**[0] 退出**（退出控制台不影响已启动的服务）。
 
 ### 命令行模式
@@ -124,7 +124,7 @@ mmg-console\
 | `MMG控制台.exe check` | 检查新版本 |
 | `MMG控制台.exe upgrade` | 升级到最新版本 |
 | `MMG控制台.exe install-upstream` | 下载/安装上游最新版源码（非交互） |
-| `MMG控制台.exe version` | 打印控制台版本号（如 `1.0.10`） |
+| `MMG控制台.exe version` | 打印控制台版本号（如 `1.0.11`） |
 | `MMG控制台.exe netcheck` | 网络出口连通性诊断（直连 / 代理 / curl 代发） |
 | `MMG控制台.exe log` | 查看当天诊断日志 |
 | `MMG控制台.exe autostart on\|off` | 开启 / 关闭登录自启 |
@@ -220,7 +220,7 @@ mmg-console\
 powershell -ExecutionPolicy Bypass -File src\build-console.ps1
 
 # 打绿色版 zip：只打包控制台本体，不含上游源码；首次运行由 [8] 下载
-powershell -ExecutionPolicy Bypass -File src\package-portable.ps1 [-Version 1.0.10]
+powershell -ExecutionPolicy Bypass -File src\package-portable.ps1 [-Version 1.0.11]
 
 # 本地以 editable 方式安装上游服务端（开发/调试）
 uv tool install --editable .\mcp-manager-gateway --python 3.13 --force

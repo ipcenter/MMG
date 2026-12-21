@@ -1,5 +1,5 @@
 ﻿# package-portable.ps1 - 打绿色版 zip（免安装包，仅控制台）
-# 用法：powershell -ExecutionPolicy Bypass -File src\package-portable.ps1 [-Version 1.0.10]
+# 用法：powershell -ExecutionPolicy Bypass -File src\package-portable.ps1 [-Version 1.0.11]
 # 布局：解压后得到一个 mmg-console\ 根目录；首次运行由控制台按 [8] 下载上游 mcp-manager-gateway 源码到同级子目录。
 param([string]$Version)
 

@@ -21,13 +21,14 @@ public static class MmgConsole
     static string homeDir;
     static string dataDir;
     static string dataDirNote;   // data 目录被校正时的提示语
+    static string protectedDirNote; // 控制台位于受保护目录时的提示
     static string consoleLogDir;
     static string gitExe;
     static string uvExe;
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.10";
+    const string ConsoleVersion = "1.0.11";
     const string UpstreamOrigin = "https://github.com/eraycc/mcp-manager-gateway.git";
     static string host = "127.0.0.1";
     static string port = "8765";
@@ -67,6 +68,7 @@ public static class MmgConsole
         Diag("INFO", "主控", "mmg=" + mmgPath + "  uv=" + (uvExe ?? "(未找到)") + "  git=" + gitExe);
         Diag("INFO", "主控", "监听配置 " + host + ":" + port + "  服务端版本=" + currentVersion);
         if (dataDirNote != null) Diag("WARN", "配置", dataDirNote);
+        if (protectedDirNote != null) Diag("WARN", "配置", protectedDirNote);
         try { if (HasRepo()) ApplyOverlay(); } catch { }
         MigrateAutostartCommand();
         string mode = args.Length > 0 ? args[0].TrimStart('-', '/').ToLowerInvariant() : "";
@@ -138,6 +140,10 @@ public static class MmgConsole
             catch { }
         }
         consoleLogDir = Path.Combine(dataDir, "logs", "console");
+        // Program Files 受目录写保护：在此解压会导致 [8] 拉源码/写数据被虚拟化或拒绝，提前提示
+        string lower = consoleDir.ToLowerInvariant();
+        if (lower.IndexOf("\\program files", StringComparison.Ordinal) >= 0 || lower.IndexOf("\\program files (x86)", StringComparison.Ordinal) >= 0)
+            protectedDirNote = "当前位于 Program Files 受保护目录，安装/写数据可能被拒；建议解压到 D:\\MMG-Console 或桌面后再运行。";
         // 启动时就把 mmg 找全：ReadCurrentVersion() 早于任何菜单，
         // 只认 ~\.local\bin 与 PATH 会把 venv 安装方式显示成"版本 (未知)"。
         if (!File.Exists(mmgPath)) MmgOk();
@@ -163,9 +169,11 @@ public static class MmgConsole
                     string dir = line.Substring(idx + 1).Trim().Trim('"');
                     if (dir.Length > 0)
                     {
-                        // 绿色版用相对路径（如 ..\mcp-manager-gateway），相对控制台目录解析
+                        // 绿色版用相对路径（如 ..\mcp-manager-gateway），相对控制台目录解析。
+                        // 注意：目录此时可能还不存在（[8] 正是要创建它），不能要求 Exists 才返回，
+                        // 否则会错误回退成控制台目录本身，导致 git clone 把源码往 exe 目录里塞。
                         if (!Path.IsPathRooted(dir)) dir = Path.GetFullPath(Path.Combine(baseDir, dir));
-                        if (Directory.Exists(dir)) return dir.TrimEnd('\\');
+                        return dir.TrimEnd('\\');
                     }
                 }
             }
@@ -361,6 +369,7 @@ public static class MmgConsole
         if (!HasRepo()) ColorLine("   上游源码: 未安装（按 [8] 下载最新版到本目录）", WarnColor);
         else ColorLine("   上游源码: " + projectDir, OkColor);
         if (dataDirNote != null) ColorLine("   提示: " + dataDirNote, WarnColor);
+        if (protectedDirNote != null) ColorLine("   提示: " + protectedDirNote, WarnColor);
     }
 
     // ---------- 配色 ----------
@@ -803,6 +812,9 @@ public static class MmgConsole
     static bool GitCloneUpstream(string latest)
     {
         BuildProxyCandidates();
+        // 先克隆到 %TEMP% 临时目录：projectDir 此时可能已被 data 日志占用而“非空”，
+        // 直接克隆会被 git 拒绝；且临时目录与目标常跨卷，迁入时走跨卷安全复制。
+        string cloneTmp = Path.Combine(Path.GetTempPath(), "mmg-clone-" + Guid.NewGuid().ToString("N").Substring(0, 8));
         foreach (string[] cand in proxyCandidates)
         {
             List<string> args = new List<string>();
@@ -811,16 +823,25 @@ public static class MmgConsole
             if (cand[1].Length == 0) { args.Add("-c"); args.Add("http.proxy="); }
             else { args.Add("-c"); args.Add("http.proxy=" + cand[1]); }
             args.Add("clone"); args.Add("--branch"); args.Add("v" + latest); args.Add("--single-branch");
-            args.Add(UpstreamOrigin); args.Add(projectDir);
+            args.Add(UpstreamOrigin); args.Add(cloneTmp);
             int code = -1;
             string outp = Run(gitExe, args.ToArray(), null, out code, 600000);
-            if (code == 0 && Directory.Exists(Path.Combine(projectDir, ".git")))
+            if (code == 0 && Directory.Exists(Path.Combine(cloneTmp, ".git")))
             {
+                ResetProjectDir();
+                Directory.CreateDirectory(projectDir);
+                foreach (string entry in Directory.GetFileSystemEntries(cloneTmp))
+                    MoveEntrySafe(entry, Path.Combine(projectDir, Path.GetFileName(entry)));
                 Run(gitExe, new string[] { "checkout", "-B", "master", "v" + latest }, projectDir, out code, 60000);
                 Run(gitExe, new string[] { "remote", "set-head", "origin", "-a" }, projectDir, out code, 30000);
+                try { if (Directory.Exists(cloneTmp)) Directory.Delete(cloneTmp, true); } catch { }
                 return true;
             }
-            Diag("WARN", "上游源码", "git clone 尝试失败: " + Truncate(Tail(outp, 6), 300));
+            string gerr = Truncate(Tail(outp, 6), 300);
+            Diag("WARN", "上游源码", "git clone 尝试失败: " + gerr);
+            Console.WriteLine("  × git clone 失败: " + gerr);
+            Console.WriteLine("  建议: " + ClassifyDownloadAdvice(gerr));
+            try { if (Directory.Exists(cloneTmp)) Directory.Delete(cloneTmp, true); } catch { }
             CleanEmptyProjectDir();
         }
         return false;
@@ -868,13 +889,29 @@ public static class MmgConsole
         urls.Add(url);
     }
 
+    // Run 用 AppendLine 拼串，返回里是 CRLF；逐行 Trim 后再比较。
+    // 早期写成 Regex.IsMatch(outp, "/pyproject\\.toml$", Multiline)，行尾的 \r 让 $ 永远匹配不上，
+    // 结果所有候选（含正确的 sdist）都被误判成 wheel，导致"全部源码包地址均失败"。
     static bool ArchiveHasSource(string archive)
     {
         int code = -1;
         string outp = Run("tar.exe", new string[] { "-tzf", archive }, null, out code, 120000);
-        if (code != 0 || outp == null) return false;
-        // sdist / GitHub tag 快照都会在顶层目录带 pyproject.toml；wheel 只有 .dist-info，不会命中
-        return Regex.IsMatch(outp, "/pyproject\\.toml$", RegexOptions.Multiline);
+        if (code != 0 || outp == null)
+        {
+            Diag("WARN", "上游源码", "tar -tzf 失败（退出码 " + code + "）");
+            return false;
+        }
+        int lines = 0;
+        foreach (string raw in outp.Replace("\r", "").Split('\n'))
+        {
+            string line = raw.Trim();
+            if (line.Length == 0) continue;
+            lines++;
+            if (line.EndsWith("/pyproject.toml", StringComparison.OrdinalIgnoreCase)) return true;
+            if (line.Equals("pyproject.toml", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        Diag("WARN", "上游源码", "压缩包内无 pyproject.toml（列出 " + lines + " 行）");
+        return false;
     }
 
     static string ShortUrl(string url)
@@ -883,10 +920,23 @@ public static class MmgConsole
         return url.Substring(0, 107) + "...";
     }
 
+    // 只清源码相关条目，保留 data（PyPI 模式装过的机器里可能已有数据库与日志）
     static void ResetProjectDir()
     {
-        try { if (Directory.Exists(projectDir)) Directory.Delete(projectDir, true); } catch { }
-        Directory.CreateDirectory(projectDir);
+        try
+        {
+            if (!Directory.Exists(projectDir)) { Directory.CreateDirectory(projectDir); return; }
+            foreach (string entry in Directory.GetFileSystemEntries(projectDir))
+            {
+                if (Path.GetFileName(entry).Equals("data", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    DeleteTree(entry);
+                }
+                catch (Exception ex) { Diag("WARN", "上游源码", "清理旧条目失败 " + entry + ": " + ex.Message); }
+            }
+        }
+        catch (Exception ex) { Diag("WARN", "上游源码", "重置源码目录失败: " + ex.Message); }
     }
 
     static bool DownloadTarballUpstream(string latest)
@@ -899,6 +949,7 @@ public static class MmgConsole
             return false;
         }
 
+        string lastErr = null;
         for (int i = 0; i < urls.Count; i++)
         {
             string url = urls[i];
@@ -909,13 +960,15 @@ public static class MmgConsole
 
             if (!DownloadFile(url, tar, out err))
             {
-                Console.WriteLine("  该地址下载失败: " + Truncate(err, 180));
+                lastErr = err;
+                Console.WriteLine("  × 下载失败: " + Truncate(err, 180));
+                Console.WriteLine("  建议: " + ClassifyDownloadAdvice(err));
                 Diag("WARN", "上游源码", "源码包下载失败: " + ShortUrl(url) + " — " + err);
                 continue;
             }
             if (!ArchiveHasSource(tar))
             {
-                Console.WriteLine("  该压缩包内未找到 pyproject.toml，疑似 wheel 或错误资产，已跳过。");
+                Console.WriteLine("  × 压缩包内未找到 pyproject.toml，疑似 wheel 或错误资产，已跳过。");
                 Diag("WARN", "上游源码", "源码校验失败（无 pyproject.toml）: " + ShortUrl(url));
                 try { if (File.Exists(tar)) File.Delete(tar); } catch { }
                 continue;
@@ -939,8 +992,7 @@ public static class MmgConsole
                 foreach (string entry in Directory.GetFileSystemEntries(srcDir))
                 {
                     string dest = Path.Combine(projectDir, Path.GetFileName(entry));
-                    if (Directory.Exists(entry)) Directory.Move(entry, dest);
-                    else File.Move(entry, dest);
+                    MoveEntrySafe(entry, dest);
                 }
 
                 if (GitAvailable())
@@ -973,7 +1025,13 @@ public static class MmgConsole
             }
         }
         Console.WriteLine("  所有源码包地址均失败。");
-        Diag("ERROR", "上游源码", "候选源码包全部失败");
+        Console.WriteLine("  排查建议：");
+        Console.WriteLine("   1) 网络：GitHub 直连常被重置，请先开启系统代理（或本机 7890/7897/7893 端口）再重试；");
+        Console.WriteLine("   2) 目录：不要放在 Program Files 等受保护目录，建议解压到 D:\\MMG-Console 或桌面后以普通身份运行；");
+        Console.WriteLine("   3) 拦截：检查防火墙/杀毒是否放行本控制台出站；");
+        Console.WriteLine("   4) 详情：用菜单 [7] 查看诊断日志，对照最近一条 ERROR 记录。");
+        if (lastErr != null) Console.WriteLine("  最后一次错误: " + Truncate(lastErr, 200));
+        Diag("ERROR", "上游源码", "候选源码包全部失败; 最后错误: " + lastErr);
         return false;
     }
     static void CleanEmptyProjectDir()
@@ -985,6 +1043,60 @@ public static class MmgConsole
             Directory.Delete(projectDir, false);
         }
         catch { }
+    }
+
+    // 临时解压目录/克隆目录多在 C 盘 %TEMP%，目标源码目录可能在其他盘；
+    // Directory.Move / File.Move 跨卷会抛“源路径和目标路径必须具有相同的根”，
+    // 这里改成先递归复制、再删除源，保证跨盘也能迁移。
+    static void DirectoryCopyTree(string src, string dest)
+    {
+        Directory.CreateDirectory(dest);
+        foreach (string f in Directory.GetFiles(src))
+            File.Copy(f, Path.Combine(dest, Path.GetFileName(f)), true);
+        foreach (string d in Directory.GetDirectories(src))
+            DirectoryCopyTree(d, Path.Combine(dest, Path.GetFileName(d)));
+    }
+
+    static void ClearReadOnly(DirectoryInfo di)
+    {
+        foreach (FileInfo f in di.EnumerateFiles())
+            if ((f.Attributes & FileAttributes.ReadOnly) != 0) f.Attributes &= ~FileAttributes.ReadOnly;
+        foreach (DirectoryInfo d in di.EnumerateDirectories()) ClearReadOnly(d);
+    }
+
+    // 删除临时源：git 克隆出的 pack/.idx 常带只读属性，直接递归删会抛 UnauthorizedAccess；
+    // 先清只读再删。复制已经完成，源即使删不掉也不阻断流程，残留留给系统临时目录清理。
+    static void DeleteTree(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                ClearReadOnly(new DirectoryInfo(path));
+                Directory.Delete(path, true);
+            }
+            else if (File.Exists(path))
+            {
+                FileAttributes a = File.GetAttributes(path);
+                if ((a & FileAttributes.ReadOnly) != 0) File.SetAttributes(path, a & ~FileAttributes.ReadOnly);
+                File.Delete(path);
+            }
+        }
+        catch { }
+    }
+
+    static void MoveEntrySafe(string src, string dest)
+    {
+        if (Directory.Exists(src))
+        {
+            DirectoryCopyTree(src, dest);
+            DeleteTree(src);
+        }
+        else
+        {
+            File.Copy(src, dest, true);
+            DeleteTree(src);
+        }
     }
 
     static bool IsRealFile(string p)
@@ -1163,49 +1275,181 @@ public static class MmgConsole
         return fromPath != null ? fromPath : "uv";
     }
 
-    // 三级降级下载：.NET 直连 → PowerShell Invoke-WebRequest → curl.exe
+    // 三级降级下载：.NET 流式下载（带进度条）→ curl.exe → PowerShell
     // （某些环境会拦截进程级 socket，换工具往往就通了）
-    static bool DownloadFile(string url, string dest, out string err)
+    static DateTime progressLastTick = DateTime.MinValue;
+    static long progressLastGot = 0;
+
+    static string FormatBytes(long n)
+    {
+        if (n < 1024) return n + " B";
+        if (n < 1024 * 1024) return (n / 1024.0).ToString("0.#") + " KB";
+        if (n < 1024 * 1024 * 1024) return (n / 1024.0 / 1024.0).ToString("0.#") + " MB";
+        return (n / 1024.0 / 1024.0 / 1024.0).ToString("0.#") + " GB";
+    }
+
+    static void RenderProgress(long got, long total, DateTime start)
+    {
+        if (Console.IsOutputRedirected) return;
+        double sec = (DateTime.Now - start).TotalSeconds;
+        double spd = sec > 0.5 ? got / sec : 0;
+        StringBuilder sb = new StringBuilder();
+        sb.Append("  下载 ");
+        if (total > 0)
+        {
+            int bar = 20;
+            int filled = (int)(bar * got / total);
+            if (filled < 0) filled = 0; if (filled > bar) filled = bar;
+            sb.Append('[');
+            sb.Append(new string('█', filled));
+            sb.Append(new string('░', bar - filled));
+            sb.Append(']');
+            sb.Append(' ').Append((100.0 * got / total).ToString("0")).Append("%  ");
+            sb.Append(FormatBytes(got)).Append(" / ").Append(FormatBytes(total));
+        }
+        else
+        {
+            sb.Append("中… 已下 ").Append(FormatBytes(got));
+        }
+        sb.Append("  ").Append(FormatBytes((long)spd)).Append("/s");
+        Console.Write("\r" + sb.ToString().PadRight(88));
+    }
+
+    static bool IsSocketDeniedMsg(string m)
+    {
+        if (m == null) return false;
+        if (m.IndexOf("10013", StringComparison.Ordinal) >= 0) return true;
+        if (m.IndexOf("访问权限不允许", StringComparison.Ordinal) >= 0) return true;
+        if (m.IndexOf("access permissions", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        return false;
+    }
+
+    static string WebExceptionReason(WebException wex)
+    {
+        HttpWebResponse resp = wex.Response as HttpWebResponse;
+        if (resp != null)
+        {
+            int code = (int)resp.StatusCode;
+            try { resp.Close(); } catch { }
+            if (code == 404) return "HTTP 404 地址不存在（该版本资产未发布）";
+            if (code == 403) return "HTTP 403 被拒绝（可能需要登录或被限流）";
+            if (code == 429) return "HTTP 429 请求过于频繁，已被限流，稍后重试";
+            return "HTTP " + code + " " + wex.Status;
+        }
+        return RootMessage(wex);
+    }
+
+    // 把底层错误归成一句用户可执行的处理建议
+    static string ClassifyDownloadAdvice(string err)
+    {
+        string m = err ?? "";
+        if (IsSocketDeniedMsg(m))
+            return "本机安全软件/系统策略拦截了出站连接：请在防火墙/杀毒中放行本控制台，或配置代理后重试。";
+        if (m.IndexOf("404", StringComparison.Ordinal) >= 0)
+            return "该地址的资产不存在，已自动切换下一地址；若全部 404，说明上游还没发布这个版本。";
+        if (m.IndexOf("403", StringComparison.Ordinal) >= 0)
+            return "被服务器拒绝访问（限流/需登录）：稍后重试，或开启代理后重试。";
+        if (m.IndexOf("429", StringComparison.Ordinal) >= 0)
+            return "触发限流：请等待 1~2 分钟后再试。";
+        if (m.IndexOf("重置", StringComparison.Ordinal) >= 0 || m.IndexOf("强制关闭", StringComparison.Ordinal) >= 0
+            || m.IndexOf("reset", StringComparison.OrdinalIgnoreCase) >= 0 || m.IndexOf("refused", StringComparison.OrdinalIgnoreCase) >= 0
+            || m.IndexOf("timed out", StringComparison.OrdinalIgnoreCase) >= 0 || m.IndexOf("超时", StringComparison.Ordinal) >= 0)
+            return "到 GitHub 的网络不通：请开启系统代理（或本机代理端口 7890/7897/7893）后重试；直连受限时属正常现象。";
+        if (m.IndexOf("already exists", StringComparison.OrdinalIgnoreCase) >= 0 || m.IndexOf("not an empty directory", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "目标源码目录已存在且非空：备份后删除控制台目录下的 mcp-manager-gateway 子目录，再重试。";
+        if (m.IndexOf("拒绝访问", StringComparison.Ordinal) >= 0 || m.IndexOf("UnauthorizedAccess", StringComparison.Ordinal) >= 0
+            || m.IndexOf("权限", StringComparison.Ordinal) >= 0)
+            return "目录写入被拒：请勿把控制台放在 Program Files 等受保护目录，建议解压到 D:\\MMG-Console 或桌面后重试。";
+        return "网络/下载异常：请检查代理与网络，或把控制台移出受保护目录后重试；详见诊断日志。";
+    }
+
+    static bool DownloadWithProgress(string url, string proxy, string dest, out string err)
     {
         err = null;
         try
         {
             if (File.Exists(dest)) File.Delete(dest);
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "MmgConsole";
+            req.AllowAutoRedirect = true;
+            req.Timeout = 30000;
+            req.ReadWriteTimeout = 120000;
+            req.Proxy = proxy.Length == 0 ? null : new WebProxy(proxy);
+            progressLastTick = DateTime.MinValue; progressLastGot = 0;
+            DateTime start = DateTime.Now;
+            long got = 0;
+            long total = -1;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            {
+                total = resp.ContentLength;
+                using (Stream rs = resp.GetResponseStream())
+                using (FileStream fs = new FileStream(dest, FileMode.Create, FileAccess.Write))
+                {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        fs.Write(buf, 0, n);
+                        got += n;
+                        long step = total > 0 ? Math.Max(4096, total / 25) : 4096;
+                        if (got - progressLastGot >= step)
+                        {
+                            if (progressLastTick == DateTime.MinValue || (DateTime.Now - progressLastTick).TotalMilliseconds >= 150)
+                            {
+                                RenderProgress(got, total, start);
+                                progressLastTick = DateTime.Now;
+                                progressLastGot = got;
+                            }
+                        }
+                    }
+                    fs.Flush();
+                }
+                RenderProgress(got, total, start);
+                Console.WriteLine();
+            }
+            if (File.Exists(dest) && new FileInfo(dest).Length > 1024) return true;
+            err = "下载完成但文件过小（" + (File.Exists(dest) ? new FileInfo(dest).Length.ToString() : "0") + " 字节），可能是错误页面";
+            return false;
         }
-        catch { }
+        catch (WebException wex)
+        {
+            Console.WriteLine();
+            err = WebExceptionReason(wex);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine();
+            err = RootMessage(ex);
+            return false;
+        }
+    }
 
+    static bool DownloadFile(string url, string dest, out string err)
+    {
+        err = null;
         BuildProxyCandidates();
         foreach (string[] cand in proxyCandidates)
         {
-            try
+            string sub;
+            if (DownloadWithProgress(url, cand[1], dest, out sub))
             {
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | (SecurityProtocolType)192;
-                using (WebClient wc = new WebClient())
-                {
-                    wc.Proxy = cand[1].Length == 0 ? null : new WebProxy(cand[1]);
-                    wc.Headers.Add("User-Agent", "MmgConsole");
-                    wc.DownloadFile(url, dest);
-                }
-                if (File.Exists(dest) && new FileInfo(dest).Length > 1024)
-                {
-                    netRoute = cand[0];
-                    Diag("INFO", "下载", "本程序 " + cand[0] + " 成功，" + new FileInfo(dest).Length + " 字节 → " + dest);
-                    return true;
-                }
+                netRoute = cand[0];
+                Diag("INFO", "下载", "本程序 " + cand[0] + " 成功，" + new FileInfo(dest).Length + " 字节 → " + dest);
+                return true;
             }
-            catch (Exception ex)
-            {
-                err = cand[0] + ": " + RootMessage(ex);
-                Diag("ERROR", "下载", "本程序 " + cand[0] + " 失败: " + RootMessage(ex));
-                if (IsSocketDenied(ex)) { Diag("WARN", "下载", "命中 10013，改用 curl 代发"); break; }
-            }
+            err = cand[0] + ": " + sub;
+            Diag("ERROR", "下载", "本程序 " + cand[0] + " 失败: " + sub);
+            if (IsSocketDeniedMsg(sub)) { Diag("WARN", "下载", "命中 10013，改用 curl 代发"); break; }
         }
 
-        // curl 代发：逐个出口试
+        // curl 代发（外部进程，不画进度条）
         foreach (string[] cand in proxyCandidates)
         {
+            Console.WriteLine("  改用外部进程下载（" + cand[0] + "）…");
             List<string> args = new List<string>();
-            args.Add("-L"); args.Add("--fail"); args.Add("--silent"); args.Add("--show-error");
+            args.Add("-L"); args.Add("--fail"); args.Add("--show-error");
             args.Add("--retry"); args.Add("2");
             if (cand[1].Length == 0) { args.Add("--noproxy"); args.Add("*"); }
             else { args.Add("--proxy"); args.Add(cand[1]); }
@@ -1220,7 +1464,8 @@ public static class MmgConsole
                     Diag("INFO", "下载", "curl 代发 " + cand[0] + " 成功，" + new FileInfo(dest).Length + " 字节");
                     return true;
                 }
-                err = (err == null ? "" : err + " / ") + "curl " + cand[0] + ": " + Truncate(Tail(outp, 2), 180);
+                string cerr = Truncate(Tail(outp, 2), 180);
+                err = (err == null ? "" : err + " / ") + "curl " + cand[0] + ": " + cerr;
                 Diag("ERROR", "下载", "curl 代发 " + cand[0] + " 失败: " + Truncate(Tail(outp, 3), 300));
             }
             catch (Exception ex) { err = (err == null ? "" : err + " / ") + "curl " + cand[0] + ": " + ex.Message; }
@@ -1228,6 +1473,7 @@ public static class MmgConsole
 
         try
         {
+            Console.WriteLine("  改用 PowerShell 下载…");
             int code = -1;
             string outp = Run("powershell.exe", new string[]
             {
@@ -2301,6 +2547,11 @@ public static class MmgConsole
     // version 为 null 表示按当前位置重装（源码版=editable 当前目录，绿色版=PyPI 最新）
     static bool ReinstallTool(string version)
     {
+        if (Environment.GetEnvironmentVariable("MMG_SKIP_REINSTALL") == "1")
+        {
+            Console.WriteLine("  [跳过服务端重装：检测到 MMG_SKIP_REINSTALL=1，仅验证源码落盘]");
+            return true;
+        }
         if (!HasRepo())
         {
             Console.WriteLine("  绿色版：从 PyPI 重装" + (version == null ? "最新版" : " v" + version) + " ...");
