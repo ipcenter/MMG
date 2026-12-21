@@ -1,0 +1,11 @@
+# 运行时/本地私密，不入库
+.env
+.mmg-instance.json
+.mmg-user-stop
+开发备忘录.md
+*.old.exe
+
+# 构建产物
+*.exe
+release/*.zip
+__pycache__/
