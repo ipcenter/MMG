@@ -71,6 +71,24 @@ function Read-EnvConfig {
     if (-not $result['PUBLIC_URL']) {
         $result['PUBLIC_URL'] = "http://$($result['HOST']):$($result['PORT'])"
     }
+    # 绿色版布局：没有 .env 时，按 mmg-console.ini 的 REPO_DIR（支持相对路径）把数据目录落到 <仓库>\data
+    if (-not $result['DATA_DIR']) {
+        $ini = Join-Path $scriptDir 'mmg-console.ini'
+        if (Test-Path -LiteralPath $ini) {
+            foreach ($raw in (Get-Content -LiteralPath $ini -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                $line = $raw.Trim().TrimStart([char]0xFEFF)
+                if ($line -eq '' -or $line.StartsWith('#')) { continue }
+                $i = $line.IndexOf('=')
+                if ($i -le 0) { continue }
+                if ($line.Substring(0, $i).Trim() -ne 'REPO_DIR') { continue }
+                $dir = $line.Substring($i + 1).Trim().Trim('"')
+                if ($dir -eq '') { continue }
+                if (-not [IO.Path]::IsPathRooted($dir)) { $dir = [IO.Path]::GetFullPath((Join-Path $scriptDir $dir)) }
+                if (Test-Path -LiteralPath $dir) { $result['DATA_DIR'] = (Join-Path $dir 'data') }
+                break
+            }
+        }
+    }
     return $result
 }
 

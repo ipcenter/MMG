@@ -27,7 +27,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.7";
+    const string ConsoleVersion = "1.0.8";
     static string host = "127.0.0.1";
     static string port = "8765";
     static string publicUrl = "http://127.0.0.1:8765";
@@ -159,7 +159,12 @@ public static class MmgConsole
                     if (idx <= 0) continue;
                     if (!string.Equals(line.Substring(0, idx).Trim(), "REPO_DIR", StringComparison.OrdinalIgnoreCase)) continue;
                     string dir = line.Substring(idx + 1).Trim().Trim('"');
-                    if (dir.Length > 0 && Directory.Exists(dir)) return dir.TrimEnd('\\');
+                    if (dir.Length > 0)
+                    {
+                        // 绿色版用相对路径（如 ..\mcp-manager-gateway），相对控制台目录解析
+                        if (!Path.IsPathRooted(dir)) dir = Path.GetFullPath(Path.Combine(baseDir, dir));
+                        if (Directory.Exists(dir)) return dir.TrimEnd('\\');
+                    }
                 }
             }
         }
@@ -1076,7 +1081,13 @@ public static class MmgConsole
         List<string> args = new List<string>();
         args.Add("tool");
         args.Add("install");
-        args.Add(version == null || version.Length == 0 ? "mcp-manager-gateway" : "mcp-manager-gateway==" + version);
+        if (version == null || version.Length == 0)
+        {
+            // 绿色版带了源码仓库：直接装本地源码（editable），版本与包内上游一致，后续升级走 git
+            if (HasRepo()) { args.Add("--editable"); args.Add(projectDir); }
+            else args.Add("mcp-manager-gateway");
+        }
+        else args.Add("mcp-manager-gateway==" + version);
         args.Add("--python");
         args.Add("3.13");
         args.Add("--force");
@@ -1132,7 +1143,9 @@ public static class MmgConsole
                 return false;
             }
         }
-        string spec = version == null || version.Length == 0 ? "mcp-manager-gateway" : "mcp-manager-gateway==" + version;
+        string spec = version == null || version.Length == 0
+            ? (HasRepo() ? projectDir : "mcp-manager-gateway")
+            : "mcp-manager-gateway==" + version;
         for (int i = 1; i <= 3; i++)
         {
             List<string> args = new List<string>();
