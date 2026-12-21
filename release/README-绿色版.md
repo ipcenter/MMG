@@ -1,4 +1,4 @@
-# MMG 控制台 v1.0.13 绿色版
+# MMG 控制台 v1.0.14 绿色版
 
 免安装、删除即卸载。解压后得到一个 `mmg-console\` 目录，双击里面的 `MMG控制台.exe` 就能用。这个包**只包含控制台本体**；上游 `mcp-manager-gateway` 源码在首次使用时由控制台下载到 `mmg-console\mcp-manager-gateway\`，之后可按 git 标签快进升级。
 
@@ -9,7 +9,7 @@
 ## 目录结构
 
 ```text
-MMG控制台-v1.0.13-绿色版.zip 解压后只有一个根目录：
+MMG控制台-v1.0.14-绿色版.zip 解压后只有一个根目录：
   mmg-console\
     MMG控制台.exe          主程序，双击运行
     MMG守护.exe            登录自启用的无窗口启动器（GUI 子系统，不建控制台）
@@ -19,7 +19,7 @@ MMG控制台-v1.0.13-绿色版.zip 解压后只有一个根目录：
     overlay\               favicon 覆盖层（源码下载/升级后自动套用）
     README.md              控制台完整说明
     README-绿色版.md        本说明
-    mcp-manager-gateway\   按 [8] 后自动生成；上游源码（独立 git 仓库，origin 指向 eraycc 上游）
+    mcp-manager-gateway\   按 D 后自动生成；上游源码（独立 git 仓库，origin 指向 eraycc 上游）
       data\                运行时数据（首次启动生成）
 ```
 
@@ -29,7 +29,7 @@ MMG控制台-v1.0.13-绿色版.zip 解压后只有一个根目录：
 2. 看状态区「环境」：
    - `环境: 就绪` → 可直接 `[1]` 启动；
    - `环境: 未就绪 —— 缺 ...` → 按 `[6]`，控制台会自动准备 uv、Python 3.13 和网关本体。
-3. 若状态区显示「上游源码: 未安装」，按 `[8]`：
+3. 若状态区显示「上游源码: 未安装」，按 `D`：
    - 优先 Git 克隆最新 tag 到 `mcp-manager-gateway\`；
    - 无 Git 或克隆失败时，按 GitHub Release sdist（`.tar.gz`）→ GitHub tag 快照 → PyPI 最新 sdist 的顺序下载源码包，`.whl` wheel 会被排除；
    - 压缩包先校验 `pyproject.toml` 再解压迁移，源码就绪后自动 editable 重装并套用 favicon 覆盖层。
@@ -45,7 +45,7 @@ MMG控制台-v1.0.13-绿色版.zip 解压后只有一个根目录：
 
 1. 下载 uv 官方压缩包并解压到 `%USERPROFILE%\.local\bin`；
 2. `uv python install 3.13`（uv 自管解释器，不污染系统 Python）；
-3. 环境准备结束后，若还没有本地源码，提示按 `[8]` 下载最新上游源码；下载完成后用本地源码 editable 安装。
+3. 环境准备结束后，若还没有本地源码，提示按 `D` 下载最新上游源码；下载完成后用本地源码 editable 安装。
 
 uv 被安全软件拦截（`os error 10013` / `tunnel error`）时，控制台会自动改用系统 Python 3.13 建独立虚拟环境再 `pip install`。任何一步失败都会打印可复制的命令，照着在 PowerShell 里跑即可；国内网络装包慢可加 `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`。
 
@@ -68,15 +68,13 @@ MMG控制台.exe /log          查看全链路诊断日志
 ## 菜单
 
 ```text
-  [1] 启动服务
+  [1] 启动 / 重启服务
   [2] 停止服务
   [3] 检查新版本（含更新说明，可直接升级）
   [4] 升级到最新版本
   [5] 自启设置（开 / 关）
   [6] 环境检测与准备（uv / Python 3.13 / mmg）
   [7] 查看诊断日志（排查问题用）
-  [8] 下载/安装上游 mcp-manager-gateway 源码（首次使用）
-  [9] 重启服务（停止后重新启动）
   [R] 刷新状态
   [0] 退出
 ```
@@ -111,4 +109,4 @@ MMG控制台.exe /log          查看全链路诊断日志
 
 ## 版本
 
-控制台 `v1.0.13`；上游服务端不在包内，首次按 `[8]` 时拉取当时的最新 tag。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。
+控制台 `v1.0.14`；上游服务端不在包内，首次按 `D` 时拉取当时的最新 tag。两者版本独立演进：控制台看 `MmgConsole.cs` 的 `ConsoleVersion`，服务端看 `pyproject.toml`。

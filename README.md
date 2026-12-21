@@ -4,7 +4,7 @@ Windows 桌面运维控制台，用来管理本机的 **MCP Manager Gateway（�
 
 控制台使用 C# 编写、系统自带 `csc.exe` 编译，单 exe 免安装，不写系统目录（唯一注册表痕迹是主动开启自启时写入的 `HKCU\...\Run\mmg-gateway`）。
 
-当前版本：**控制台 v1.0.13**。绿色包只发布控制台本体；上游 `mcp-manager-gateway` 源码由控制台在首次使用时下载到本地目录，之后按 git 标签快进升级，两者版本独立演进。
+当前版本：**控制台 v1.0.14**。绿色包只发布控制台本体；上游 `mcp-manager-gateway` 源码由控制台在首次使用时下载到本地目录，之后按 git 标签快进升级，两者版本独立演进。
 
 ---
 
@@ -24,7 +24,7 @@ mmg-console\
 ├─ overlay\                   favicon 覆盖层（4 个图标文件，源码下载/升级后自动套用）
 ├─ README.md                  本说明
 ├─ README-绿色版.md
-└─ mcp-manager-gateway\      首次按 [8] 后自动生成（上游源码，独立 .git，origin = eraycc 上游）
+└─ mcp-manager-gateway\      首次按 D 后自动生成（上游源码，独立 .git，origin = eraycc 上游）
 ```
 
 ### 本地开发仓库布局
@@ -49,7 +49,7 @@ mmg-console\
 2. 看状态区「环境」一行：
    - `环境: 就绪（uv + Python 3.13 + mmg）` → 直接按 `[1]` 启动服务；
    - `环境: 未就绪 —— 缺 ...` → 按 `[6]`，按提示确认后控制台自动准备（需联网）。
-3. 如果状态区显示「上游源码: 未安装」，按 `[8]` 下载最新版 `mcp-manager-gateway` 源码到 `mmg-console\mcp-manager-gateway\`；下载完成后自动以本地源码 editable 安装并套用 favicon 覆盖层。
+3. 如果状态区显示「上游源码: 未安装」，按 `D` 下载最新版 `mcp-manager-gateway` 源码到 `mmg-console\mcp-manager-gateway\`；下载完成后自动以本地源码 editable 安装并套用 favicon 覆盖层。
 4. 启动成功后打开 `http://127.0.0.1:8765`。
 
 运行前提：Windows 10/11，具备 `uv`、Python 3.13、`mmg` 可执行文件；**源码下载与 git 快进升级建议本机安装 Git**。控制台会在常见路径与 PATH 中查找 `git.exe`；没有 Git 时也可先用压缩包方式下载源码，但后续快进升级仍建议补装 Git。
@@ -60,7 +60,7 @@ mmg-console\
 
 ```text
 ==================================================
-   MCP Manager Gateway 控制台  v1.0.13  绿色版
+   MCP Manager Gateway 控制台  v1.0.14  绿色版
    地址: http://127.0.0.1:8765
    数据: ...\mmg-console\mcp-manager-gateway\data
 ==================================================
@@ -68,8 +68,8 @@ mmg-console\
    版本: 1.7.0
    守护: PID 27144（存活）
    自启: 已开启（登录时自动启动）
-   上游源码: E:\...\mmg-console\mcp-manager-gateway
    环境: 就绪（uv + Python 3.13 + mmg）
+   上游源码: 已安装（E:\...\mmg-console\mcp-manager-gateway）
 ```
 
 状态区每项含义：
@@ -82,7 +82,7 @@ mmg-console\
 | 版本 | 当前安装的 `mcp-manager-gateway` 版本（读 pyproject / 安装元数据） |
 | 守护 | `mmg-daemon.ps1` 的 PID（存活 / 已失效残留记录） |
 | 自启 | 已开启 / 未开启 / 已注册但被系统或安全软件禁用（含禁用时间） |
-| 上游源码 | 本地是否已下载上游源码目录；未安装时按 `[8]` 下载 |
+| 上游源码 | 本地是否已下载上游源码目录；未安装时按 `D` 下载（或按 `[1]` 启动时回车） |
 | 环境 | uv / Python 3.13 / mmg 三项检测结果 |
 | 提示 | 配置异常时的黄色提醒，例如 `DATA_DIR` 指向不存在的盘或网络盘 |
 
@@ -91,28 +91,25 @@ mmg-console\
 ## 主菜单与功能说明
 
 ```text
-  [1] 启动服务
+  [1] 启动 / 重启服务
   [2] 停止服务
   [3] 检查新版本（含更新说明，可直接升级）
   [4] 升级到最新版本
   [5] 自启设置（开 / 关）
   [6] 环境检测与准备（uv / Python 3.13 / mmg）
   [7] 查看诊断日志（排查问题用）
-  [8] 下载/安装上游 mcp-manager-gateway 源码（首次使用）
-  [9] 重启服务（停止后重新启动）
   [R] 刷新状态
   [0] 退出
 ```
 
-- **[1] 启动服务**：清除上次的停止标记；若检测到上游源码未安装（`mcp-manager-gateway\` 不存在），会先显示提示并询问 `现在下载并安装上游源码？(Y/n)`，直接回车即拉取安装最新版；随后通过 WMI 创建独立守护进程（`mmg-daemon.ps1`）再拉起 `mmg serve`。守护进程挂在 `WmiPrvSE` 下，不随控制台窗口关闭而退出；控制台轮询端口与 `/healthz`，就绪后打印耗时和监听 PID。若已有守护存活则直接等待其拉起服务，不会重复起双实例。
+- **[1] 启动 / 重启服务**：服务未运行时执行启动；服务已在运行时自动先停后起（重启），与 `[2]`+`[1]` 走同一条路径，保证选中同一个 mmg。启动时清除上次的停止标记；若检测到上游源码未安装（`mcp-manager-gateway\` 不存在），会先显示提示并询问 `现在下载并安装上游源码？(Y/n)`，直接回车即拉取安装最新版；随后通过 WMI 创建独立守护进程（`mmg-daemon.ps1`）再拉起 `mmg serve`。守护进程挂在 `WmiPrvSE` 下，不随控制台窗口关闭而退出；控制台轮询端口与 `/healthz`，就绪后打印耗时和监听 PID。若已有守护存活则直接等待其拉起服务，不会重复起双实例。
 - **[2] 停止服务**：写入 `.mmg-user-stop` 标记（守护见到后不再自动拉起），停止守护进程和监听进程，等待端口释放并清理 `.mmg-instance.json`。
 - **[3] 检查新版本**：查询上游最新 tag（GitHub API / git ls-remote 不可用时回退 PyPI），打印当前版本与最新版本；命中新版本先显示更新说明，再询问是否立即升级，答 `y` 进入升级流程。
 - **[4] 升级到最新版本**：直接执行完整升级流程（见下文「升级机制」），过程中逐项打印进度，失败自动回滚。
 - **[5] 自启设置**：子菜单 `[1] 开启自启 / [2] 关闭自启 / [0] 返回`。开启时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\mmg-gateway`，值为 `"<根目录>\MMG守护.exe"`，并清除 `StartupApproved` 里的禁用标记；关闭时删除 Run 值与禁用标记。已注册但被任务管理器/360 禁用时，状态区会红字提示并可用 `[5]` 一键恢复。
 - **[6] 环境检测与准备**：显示 uv / Python 3.13 / mmg 的实际路径与结论；缺件时给出可复制的命令行，可确认由控制台自动完成：下载 uv → `uv python install 3.13` → 安装网关本体。uv 被安全软件拦截（`10013` / `tunnel error`）时自动降级为系统 Python 3.13 建独立 venv 再 `pip install`。环境准备结束后，若还没有本地上游源码，会接着提示下载源码。
 - **[7] 查看诊断日志**：显示当天控制台全链路诊断日志（也可直接打开 `data\logs\console\console-YYYYMMDD.log`）。
-- **[8] 下载/安装上游源码**：先探测最新上游版本，优先用 Git 克隆到临时目录再迁入 `mmg-console\mcp-manager-gateway\`（不要求目标目录为空，`data\` 会保留）；克隆不可用时按候选链下载 GitHub 源码压缩包（`.NET` 流式下载会显示进度条：字节数/总量/速度；外部 curl/PowerShell 代发会提示切换），下载失败立即打印具体原因和可执行的处理建议（10013 被拦截、代理/网络不通、404 资产未发布、目录写入被拒等），全部候选失败时汇总排查步骤。源码就绪后自动执行 editable 重装、套用 favicon 覆盖层；控制台位于 `Program Files` 等受保护目录时状态区会提前黄字提醒。
-- **[9] 重启服务**：等同于先按 `[2]` 停止、再按 `[1]` 启动，复用同一条启动路径（上游源码缺失检测提示、守护拉起、重试与健康检查完全一致），保证「启动」与「重启」选中的是同一个 mmg 路径。
+- **[D] 下载/安装上游源码**（不占主菜单：状态区「环境」下方一行实时提示是否已安装，未安装时显示 `按 D 下载/安装 mcp-manager-gateway 源码（首次使用）`）：先探测最新上游版本，优先用 Git 克隆到临时目录再迁入 `mmg-console\mcp-manager-gateway\`（不要求目标目录为空，`data\` 会保留）；克隆不可用时按候选链下载 GitHub 源码压缩包（`.NET` 流式下载会显示进度条：字节数/总量/速度；外部 curl/PowerShell 代发会提示切换），下载失败立即打印具体原因和可执行的处理建议（10013 被拦截、代理/网络不通、404 资产未发布、目录写入被拒等），全部候选失败时汇总排查步骤。源码就绪后自动执行 editable 重装、套用 favicon 覆盖层；控制台位于 `Program Files` 等受保护目录时状态区会提前黄字提醒。
 - **[R] 刷新状态**；**[0] 退出**（退出控制台不影响已启动的服务）。
 
 ### 命令行模式
@@ -127,7 +124,7 @@ mmg-console\
 | `MMG控制台.exe check` | 检查新版本 |
 | `MMG控制台.exe upgrade` | 升级到最新版本 |
 | `MMG控制台.exe install-upstream` | 下载/安装上游最新版源码（非交互） |
-| `MMG控制台.exe version` | 打印控制台版本号（如 `1.0.13`） |
+| `MMG控制台.exe version` | 打印控制台版本号（如 `1.0.14`） |
 | `MMG控制台.exe netcheck` | 网络出口连通性诊断（直连 / 代理 / curl 代发） |
 | `MMG控制台.exe log` | 查看当天诊断日志 |
 | `MMG控制台.exe autostart on\|off` | 开启 / 关闭登录自启 |
@@ -157,7 +154,7 @@ mmg-console\
 7. **重新套用 favicon 覆盖层**；
 8. 启动服务并健康检查；任一步失败自动 `git reset --hard` 回滚代码、重装原版本，并把 `data` 还原回备份（含清理 SQLite `-wal` / `-shm`）。
 
-只有本地目录中确实没有 `.git`（例如压缩包兜底路线且未装 Git）时，才退回从 PyPI 覆盖安装；这种模式后续不能做 git 快进升级，建议补装 Git 后按 `[8]` 重新下载源码。
+只有本地目录中确实没有 `.git`（例如压缩包兜底路线且未装 Git）时，才退回从 PyPI 覆盖安装；这种模式后续不能做 git 快进升级，建议补装 Git 后按 `D` 重新下载源码。
 
 ## favicon 覆盖层
 
@@ -211,8 +208,8 @@ mmg-console\
 
 - **状态黄色「端口通但 /healthz 未通过」**：端口被其他进程占用，或 mmg 正在启动/异常；按 `[7]` 看日志、查 `mmg-serve.err.log`。
 - **自启显示已开启但登录没反应**：任务管理器/安全软件禁用了启动项；按 `[5]` 重新开启会清掉 `StartupApproved` 禁用标记。若仍被拦截，把程序加入安全软件信任。
-- **按 `[8]` 下载源码失败**：先跑 `netcheck` 看网络出口；GitHub 直连受限时可走本机代理。压缩包兜底路线不依赖 Git，但建议补装 Git 以便后续快进升级。
-- **升级后版本仍显示旧号（如已升 1.7.0 仍显示 1.6.9）**：机器上可能同时存在旧的 venv 安装（%USERPROFILE%\\.mcp-manager\\venv）与 uv 工具安装（%USERPROFILE%\\.local\\bin\\mmg.exe），或 uv 工具安装的 editable 源码目录已被删除（启动器还在，但运行报 ModuleNotFoundError）。v1.0.13 起控制台逐个候选实际运行 `--version`，跳过失效项并取最高版本；选中的路径通过 `-MmgExe` 传给守护脚本，守护同样先预检再拉起，菜单 `[1]` 启动与 `[9]` 重启使用同一个 mmg。若状态区提示「上游源码: 未安装」，按 `[1]` 时直接回车（或先按 `[8]`）重新下载源码，即可恢复 1.7.0。
+- **按 `D` 下载源码失败**：先跑 `netcheck` 看网络出口；GitHub 直连受限时可走本机代理。压缩包兜底路线不依赖 Git，但建议补装 Git 以便后续快进升级。
+- **升级后版本仍显示旧号（如已升 1.7.0 仍显示 1.6.9）**：机器上可能同时存在旧的 venv 安装（%USERPROFILE%\\.mcp-manager\\venv）与 uv 工具安装（%USERPROFILE%\\.local\\bin\\mmg.exe），或 uv 工具安装的 editable 源码目录已被删除（启动器还在，但运行报 ModuleNotFoundError）。v1.0.13 起控制台逐个候选实际运行 `--version`，跳过失效项并取最高版本；选中的路径通过 `-MmgExe` 传给守护脚本，守护同样先预检再拉起，菜单 `[1] 启动 / 重启` 使用同一个 mmg。若状态区提示「上游源码: 未安装」，按 `[1]` 时直接回车（或按 `D`）重新下载源码，即可恢复 1.7.0。
 - **升级提示快进失败**：检查 `mcp-manager-gateway\` 是否有人工改动（`git -C ... status`）；覆盖层的 `M index.html` + 4 个图标是正常的，会被自动撤回。也可手动在仓库执行 `git reset --hard origin/master` 后重试（先备份 `data`）。
 - **启动失败提示 `DLL load failed` 或文件被占用**：多为杀毒软件实时扫描造成瞬时独占；把 `mmg-console\` 与 `%APPDATA%\uv\tools` 加入白名单后重试。
 - **favicon 不显示**：先确认首页包含 `favicon-32x32.png`，并执行过控制台启动/源码下载/升级以套用覆盖层；Firefox/Zen 对仅 ICO 或 `sizes="any"` 不识别，覆盖层已显式提供 16/32 PNG。
@@ -223,7 +220,7 @@ mmg-console\
 # 编译控制台与无窗口启动器（自动带图标、补 UTF-8 BOM、被占用时改名替换）
 powershell -ExecutionPolicy Bypass -File src\build-console.ps1
 
-# 打绿色版 zip：只打包控制台本体，不含上游源码；首次运行由 [8] 下载
+# 打绿色版 zip：只打包控制台本体，不含上游源码；首次运行按 D 下载
 powershell -ExecutionPolicy Bypass -File src\package-portable.ps1 [-Version 1.0.11]
 
 # 本地以 editable 方式安装上游服务端（开发/调试）
