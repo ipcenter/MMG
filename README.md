@@ -4,7 +4,7 @@ Windows 桌面运维控制台，用来管理本机的 **MCP Manager Gateway（�
 
 控制台使用 C# 编写、系统自带 `csc.exe` 编译，单 exe 免安装，不写系统目录（唯一注册表痕迹是主动开启自启时写入的 `HKCU\...\Run\mmg-gateway`）。
 
-当前版本：**控制台 v1.0.14**。绿色包只发布控制台本体；上游 `mcp-manager-gateway` 源码由控制台在首次使用时下载到本地目录，之后按 git 标签快进升级，两者版本独立演进。
+当前版本：**控制台 v1.0.15**。绿色包只发布控制台本体；上游 `mcp-manager-gateway` 源码由控制台在首次使用时下载到本地目录，之后按 git 标签快进升级，两者版本独立演进。
 
 ---
 
@@ -60,7 +60,7 @@ mmg-console\
 
 ```text
 ==================================================
-   MCP Manager Gateway 控制台  v1.0.14  绿色版
+   MCP Manager Gateway 控制台  v1.0.15  绿色版
    地址: http://127.0.0.1:8765
    数据: ...\mmg-console\mcp-manager-gateway\data
 ==================================================
@@ -124,7 +124,7 @@ mmg-console\
 | `MMG控制台.exe check` | 检查新版本 |
 | `MMG控制台.exe upgrade` | 升级到最新版本 |
 | `MMG控制台.exe install-upstream` | 下载/安装上游最新版源码（非交互） |
-| `MMG控制台.exe version` | 打印控制台版本号（如 `1.0.14`） |
+| `MMG控制台.exe version` | 打印控制台版本号（如 `1.0.15`） |
 | `MMG控制台.exe netcheck` | 网络出口连通性诊断（直连 / 代理 / curl 代发） |
 | `MMG控制台.exe log` | 查看当天诊断日志 |
 | `MMG控制台.exe autostart on\|off` | 开启 / 关闭登录自启 |
@@ -148,11 +148,13 @@ mmg-console\
 1. 读取本地上游源码当前 `HEAD`，停服务；
 2. 备份数据目录到 `mmg-console\_backups\mcp-manager-gateway-data-<时间戳>-pre<版本>`；
 3. **撤回 favicon 覆盖层**（恢复 `index.html`，清除未跟踪图标），保证仓库工作区干净；
-4. `git fetch --tags --prune origin`；
-5. `git merge --ff-only v<最新版本>`（上游仓库在当前分支快进）；
-6. `uv tool install --editable <mmg-console\mcp-manager-gateway> --python 3.13 --force` 重装服务端；
-7. **重新套用 favicon 覆盖层**；
-8. 启动服务并健康检查；任一步失败自动 `git reset --hard` 回滚代码、重装原版本，并把 `data` 还原回备份（含清理 SQLite `-wal` / `-shm`）。
+4. **自动处理本地未提交补丁**：若检测到上游源码里有跟踪文件的未提交改动（例如手工修 `environment.py` 的 Windows 环境变量），先把 `git diff --binary HEAD` 备份到 `mmg-console\_backups\local-patches\local-patch-<时间戳>.patch`，再 `git stash push` 暂存；没有本地改动则跳过；
+5. `git fetch --tags --prune origin`；
+6. `git merge --ff-only v<最新版本>`（上游仓库在当前分支快进）；
+7. 若步骤 4 暂存了本地补丁，执行 `git stash apply` 把补丁自动合并回新版本（升级确认成功后才 `git stash drop` 清理暂存）；若补丁与上游冲突无法自动合并，则中止升级、`git reset --hard` 回退到旧版本并取回补丁，旧版本继续带着补丁运行；
+8. `uv tool install --editable <mmg-console\mcp-manager-gateway> --python 3.13 --force` 重装服务端；
+9. **重新套用 favicon 覆盖层**；
+10. 启动服务并健康检查；任一步失败自动 `git reset --hard` 回滚代码、恢复本地补丁、重装原版本，并把 `data` 还原回备份（含清理 SQLite `-wal` / `-shm`）。
 
 只有本地目录中确实没有 `.git`（例如压缩包兜底路线且未装 Git）时，才退回从 PyPI 覆盖安装；这种模式后续不能做 git 快进升级，建议补装 Git 后按 `D` 重新下载源码。
 

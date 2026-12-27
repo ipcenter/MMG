@@ -28,7 +28,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.14";
+    const string ConsoleVersion = "1.0.15";
     const string UpstreamOrigin = "https://github.com/eraycc/mcp-manager-gateway.git";
     static string host = "127.0.0.1";
     static string port = "8765";
@@ -2385,6 +2385,111 @@ public static class MmgConsole
         }
     }
 
+    // 升级前自动处理上游源码里的本地未提交改动（例如手工修 environment.py 的 Windows 环境变量补丁）：
+    // 过去直接 merge --ff-only 会因本地改动与上游同文件冲突而中止。现在按
+    // 备份补丁 → git stash → 快进 → git stash apply 的流程自动处理；
+    // 升级全程确认成功后才 drop 暂存，失败/冲突/回滚时自动把补丁原样放回旧版本工作区。
+    static bool upgradePatchStashed = false;
+    static string upgradePatchBackup = null;
+
+    static string TrackedDirtySummary()
+    {
+        try
+        {
+            int rc = -1;
+            string outp = Run(gitExe, new string[] { "status", "--porcelain", "--untracked-files=no" }, projectDir, out rc, 30000);
+            if (rc != 0 || string.IsNullOrEmpty(outp)) return null;
+            List<string> names = new List<string>();
+            foreach (string raw in outp.Split('\n'))
+            {
+                string line = raw.TrimEnd('\r');
+                if (line.Length < 4) continue;
+                string path = line.Substring(3).Trim();
+                int arrow = path.IndexOf(" -> ", StringComparison.Ordinal);
+                if (arrow >= 0) path = path.Substring(arrow + 4);
+                if (path.Length >= 2 && path[0] == '"' && path[path.Length - 1] == '"') path = path.Substring(1, path.Length - 2);
+                names.Add(path);
+            }
+            return names.Count == 0 ? null : string.Join("、", names.ToArray());
+        }
+        catch { return null; }
+    }
+
+    static string BackupLocalPatch(string stamp)
+    {
+        try
+        {
+            string dir = Path.Combine(Path.Combine(consoleDir, "_backups"), "local-patches");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            int rc = -1;
+            string diff = Run(gitExe, new string[] { "diff", "--binary", "HEAD" }, projectDir, out rc, 60000);
+            if (rc != 0) return null;
+            string file = Path.Combine(dir, "local-patch-" + stamp + ".patch");
+            File.WriteAllText(file, diff ?? "", new UTF8Encoding(false));
+            return file;
+        }
+        catch { return null; }
+    }
+
+    static bool StashUpgradeLocalChanges()
+    {
+        upgradePatchStashed = false;
+        upgradePatchBackup = null;
+        string dirty = TrackedDirtySummary();
+        if (dirty == null) return true;
+        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        Console.WriteLine("  检测到上游源码的本地未提交改动：" + dirty);
+        upgradePatchBackup = BackupLocalPatch(stamp);
+        if (upgradePatchBackup != null) Console.WriteLine("  已备份本地改动补丁到: " + upgradePatchBackup);
+        int rc = -1;
+        string outp = Run(gitExe, new string[] { "stash", "push", "-m", "mmg-console-auto-" + stamp }, projectDir, out rc, 60000);
+        if (rc != 0)
+        {
+            Console.WriteLine("  暂存本地改动失败，升级中止：" + Truncate(outp, 200));
+            return false;
+        }
+        upgradePatchStashed = true;
+        Console.WriteLine("  已暂存本地改动，升级后会自动合并回新版本（冲突则回退并保留补丁）。");
+        Diag("INFO", "升级", "已自动暂存本地改动: " + dirty);
+        return true;
+    }
+
+    // 旧版本工作区下把暂存的本地补丁取回（stash pop：成功即清理该条 stash）
+    static void RestoreUpgradePatchOnOldTree()
+    {
+        if (!upgradePatchStashed) return;
+        int rc = -1;
+        string outp = Run(gitExe, new string[] { "stash", "pop" }, projectDir, out rc, 60000);
+        if (rc == 0)
+        {
+            upgradePatchStashed = false;
+            Console.WriteLine("  本地补丁已恢复到工作区。");
+        }
+        else
+        {
+            Console.WriteLine("  取回本地补丁失败，补丁仍保留在 git stash 与备份文件中" +
+                              (upgradePatchBackup != null ? "：" + upgradePatchBackup : "") + "（" + Truncate(outp, 160) + "）");
+            Diag("WARN", "升级", "取回本地补丁失败: " + Truncate(outp, 200));
+        }
+    }
+
+    static void DropUpgradePatchStash()
+    {
+        if (!upgradePatchStashed) return;
+        int rc = -1;
+        Run(gitExe, new string[] { "stash", "drop" }, projectDir, out rc, 60000);
+        if (rc == 0)
+        {
+            Console.WriteLine("  本地补丁已并入新版本工作区（暂存记录已清理，备份文件: " + (upgradePatchBackup ?? "无") + "）");
+            Diag("INFO", "升级", "本地补丁自动合并成功，stash 已清理");
+        }
+        else
+        {
+            Console.WriteLine("  清理补丁暂存记录失败（不影响运行），可稍后手动 git stash drop；备份文件: " + (upgradePatchBackup ?? "无"));
+        }
+        upgradePatchStashed = false;
+    }
+
     static bool UpgradeCore(string knownTarget)
     {
         DiagSep("升级流程");
@@ -2476,12 +2581,18 @@ public static class MmgConsole
         Console.WriteLine();
         Console.WriteLine("  撤回本地覆盖层（favicon）...");
         RevertOverlay();
+        if (!StashUpgradeLocalChanges())
+        {
+            StartService();
+            return false;
+        }
         Console.WriteLine("  拉取标签 ...");
         int rc1 = -1;
         string fetchOut = Run(gitExe, new string[] { "fetch", "--tags", "--prune", "origin" }, projectDir, out rc1, 120000);
         if (rc1 != 0)
         {
             Console.WriteLine("  git fetch 失败：" + Truncate(fetchOut, 300));
+            RestoreUpgradePatchOnOldTree();
             StartService();
             return false;
         }
@@ -2492,9 +2603,32 @@ public static class MmgConsole
         if (rc2 != 0)
         {
             Console.WriteLine("  快进失败（可能有本地改动或分支分叉）：" + Truncate(mergeOut, 300));
+            RestoreUpgradePatchOnOldTree();
             Console.WriteLine("  服务按原版本重新启动。");
             StartService();
             return false;
+        }
+
+        if (upgradePatchStashed)
+        {
+            Console.WriteLine("  合并本地补丁到 v" + latest + " ...");
+            int rcAp = -1;
+            string apOut = Run(gitExe, new string[] { "stash", "apply" }, projectDir, out rcAp, 60000);
+            if (rcAp != 0)
+            {
+                Console.WriteLine("  本地补丁与 v" + latest + " 冲突，无法自动合并：" + Truncate(apOut, 300));
+                Console.WriteLine("  升级中止：恢复原版本 v" + oldVersion + " 并取回本地补丁 ...");
+                Diag("WARN", "升级", "本地补丁与 v" + latest + " 冲突，回退到 " + oldVersion);
+                int rcR = -1;
+                Run(gitExe, new string[] { "reset", "--hard", oldHead }, projectDir, out rcR, 60000);
+                RestoreUpgradePatchOnOldTree();
+                ReinstallTool();
+                currentVersion = ReadCurrentVersion();
+                StartService();
+                Console.WriteLine("  已回到 v" + currentVersion + "，本地补丁备份: " + (upgradePatchBackup ?? "(无)"));
+                return false;
+            }
+            Console.WriteLine("  本地补丁已自动合并到新版本（升级确认成功后清理暂存）。");
         }
 
         if (!ReinstallTool()) { Rollback(oldHead, backup); return false; }
@@ -2510,6 +2644,7 @@ public static class MmgConsole
             return false;
         }
         Console.WriteLine();
+        if (upgradePatchStashed) DropUpgradePatchStash();
         Console.WriteLine("  升级完成：" + currentVersion + "  备份: " + backup);
         return true;
     }
@@ -2660,6 +2795,7 @@ public static class MmgConsole
         Console.WriteLine("  回滚到升级前提交 " + oldHead.Substring(0, Math.Min(8, oldHead.Length)) + " ...");
         int rc = -1;
         Run(gitExe, new string[] { "reset", "--hard", oldHead }, projectDir, out rc, 60000);
+        RestoreUpgradePatchOnOldTree();
         ReinstallTool();
         ApplyOverlay();
         currentVersion = ReadCurrentVersion();
