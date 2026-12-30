@@ -28,7 +28,7 @@ public static class MmgConsole
     static string currentVersion = "";
     static List<string> envProblems = new List<string>();
     static DateTime envCheckedAt = DateTime.MinValue;
-    const string ConsoleVersion = "1.0.15";
+    const string ConsoleVersion = "1.0.16";
     const string UpstreamOrigin = "https://github.com/eraycc/mcp-manager-gateway.git";
     static string host = "127.0.0.1";
     static string port = "8765";
@@ -2583,6 +2583,7 @@ public static class MmgConsole
         RevertOverlay();
         if (!StashUpgradeLocalChanges())
         {
+            ApplyOverlay();
             StartService();
             return false;
         }
@@ -2593,6 +2594,7 @@ public static class MmgConsole
         {
             Console.WriteLine("  git fetch 失败：" + Truncate(fetchOut, 300));
             RestoreUpgradePatchOnOldTree();
+            ApplyOverlay();
             StartService();
             return false;
         }
@@ -2604,6 +2606,7 @@ public static class MmgConsole
         {
             Console.WriteLine("  快进失败（可能有本地改动或分支分叉）：" + Truncate(mergeOut, 300));
             RestoreUpgradePatchOnOldTree();
+            ApplyOverlay();
             Console.WriteLine("  服务按原版本重新启动。");
             StartService();
             return false;
@@ -2623,6 +2626,7 @@ public static class MmgConsole
                 Run(gitExe, new string[] { "reset", "--hard", oldHead }, projectDir, out rcR, 60000);
                 RestoreUpgradePatchOnOldTree();
                 ReinstallTool();
+                ApplyOverlay();
                 currentVersion = ReadCurrentVersion();
                 StartService();
                 Console.WriteLine("  已回到 v" + currentVersion + "，本地补丁备份: " + (upgradePatchBackup ?? "(无)"));
@@ -2722,7 +2726,8 @@ public static class MmgConsole
         catch { return false; }
     }
 
-    // 升级前撤掉 overlay 对上游跟踪文件（index.html）的改动，保证 merge --ff-only 干净
+    // 升级前彻底撤回 overlay：跟踪文件（index.html 等）用 checkout 还原，
+    // 未跟踪的 overlay 图标直接移除（上游 v1.8.6+ 自带 favicon.ico，留着未跟踪同名文件会让 merge --ff-only 报错）
     static void RevertOverlay()
     {
         try
@@ -2731,6 +2736,28 @@ public static class MmgConsole
             int rc = -1;
             Run(gitExe, new string[] { "checkout", "--", IndexHtmlRel.Replace('\\', '/') }, projectDir, out rc, 20000);
             if (rc == 0) Diag("INFO", "覆盖层", "已还原 index.html（升级前撤回 overlay）");
+            string staticDir = Path.Combine(projectDir, "src\\mcp_manager\\static");
+            foreach (string name in OverlayIcons)
+            {
+                string rel = "src/mcp_manager/static/" + name;
+                int rcTrack = -1;
+                Run(gitExe, new string[] { "ls-files", "--error-unmatch", "--", rel }, projectDir, out rcTrack, 15000);
+                if (rcTrack == 0)
+                {
+                    int rcCo = -1;
+                    Run(gitExe, new string[] { "checkout", "--", rel }, projectDir, out rcCo, 20000);
+                    if (rcCo == 0) Diag("INFO", "覆盖层", "已还原上游跟踪的图标: " + name);
+                }
+                else
+                {
+                    string abs = Path.Combine(staticDir, name);
+                    if (File.Exists(abs))
+                    {
+                        File.Delete(abs);
+                        Diag("INFO", "覆盖层", "升级前移除未跟踪的 overlay 图标: " + name);
+                    }
+                }
+            }
         }
         catch (Exception ex) { Diag("WARN", "覆盖层", "还原失败: " + ex.Message); }
     }
